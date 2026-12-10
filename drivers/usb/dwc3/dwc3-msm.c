@@ -4918,9 +4918,21 @@ static int dwc3_msm_pm_suspend(struct device *dev)
 	 * host.
 	 */
 	if (!dwc->ignore_wakeup_src_in_hostmode || !mdwc->in_host_mode) {
-		if (!atomic_read(&dwc->in_lpm)) {
+		/*
+		 * TASK-101: host mode without LPM still aborts (stock behavior).
+		 * Peripheral mode outside LPM (cable connected, gadget configured,
+		 * bus not suspended): run the suspend path now so system suspend can
+		 * proceed. dwc3_msm_suspend aborts safely on pending device events
+		 * or cable-disconnect races.
+		 */
+		if (!atomic_read(&dwc->in_lpm) && mdwc->in_host_mode) {
 			dev_err(mdwc->dev, "Abort PM suspend!! (USB is outside LPM)\n");
 			return -EBUSY;
+		}
+		if (!atomic_read(&dwc->in_lpm)) {
+			ret = dwc3_msm_suspend(mdwc, false);
+			if (ret)
+				return ret;
 		}
 
 		atomic_set(&mdwc->pm_suspended, 1);
