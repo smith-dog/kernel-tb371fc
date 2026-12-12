@@ -165,7 +165,6 @@ source "drivers/soundwire/Kconfig"
 source "drivers/soc/Kconfig"
 
 source "drivers/devfreq/Kconfig"
-source "drivers/kernelsu/Kconfig"
 
 source "drivers/extcon/Kconfig"
 
