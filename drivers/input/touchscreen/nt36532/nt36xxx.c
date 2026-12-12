@@ -1057,36 +1057,51 @@ static struct class *nvt_lenovo_class;
 static long penraw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	long ret = -EFAULT;
+	unsigned long flags;
+	u8 count, index;
 
-	if (cmd == _IOC(_IOC_READ, 0x85, 0, 0x288)) {
-				memset(nvt_lenovo_out, 0, 0x288);
-		nvt_lenovo_out[0] = nvt_lenovo_count;
-		if (nvt_lenovo_count) {
-			/* TASK-081 D98: stock penraw_ioctl (0x8ad9cb0) start-slot
-			 * logic: slot=(index+16)&0x1f, but count<16 reads from 0.
-			 * The rebuild also had an orphan pagefault_enable() with
-			 * no matching disable - preempt-count imbalance on every
-			 * HAL ioctl. */
-			u8 slot = (nvt_lenovo_index + 0x10) & 0x1f;
-			u32 i;
-
-			if (nvt_lenovo_count < 0x10)
-				slot = 0;
-
-			for (i = 0; i < nvt_lenovo_count; i++) {
-				memcpy(nvt_lenovo_out + 8 + i * 0x28,
-				       &nvt_lenovo_buf[slot][0], 0x28);
-				slot = (slot == 0x1f) ? 0 : slot + 1;
-			}
-		}
-
-		ret = -EFAULT;
-		if (access_ok(VERIFY_WRITE, (void __user *)arg, 0x288))
-			ret = copy_to_user((void __user *)arg, nvt_lenovo_out,
-					   0x288) ? -EFAULT : 0;
-	} else {
+	/* TASK-103 D2: stock penraw_ioctl (0x8ad9cb0) compares cmd against
+	 * 0x82885000 = _IOR(0x50, 0, 0x288)
+	 * (mov w8,#0x5000 ; movk w8,#0x8288, LSL #16 ; cmp w1,w8).
+	 * The rebuild used type 0x85 (0x82888500), so every Lenovo HAL poll
+	 * fell into the reject branch - live proof: dmesg "unsupported command
+	 * -2104995840" (= 0x82885000) at ~120 Hz, i.e. /dev/lenovo_penraw never
+	 * delivered a single frame and the ink path degraded to pen_dev input. */
+	if (cmd != _IOC(_IOC_READ, 0x50, 0, 0x288)) {
 		pr_warn("unsupported command %d\n", cmd);
+		return -EFAULT;
 	}
+
+	/* TASK-103 D3: stock snapshots index+count under local_irq_save
+	 * (mrs x10,daif ; msr DAIFSet,#0x2 ; ... ; msr daif,x10) because the
+	 * writer (nvt_ts_work_func) runs in IRQ context. The rebuild read them
+	 * unprotected, so a torn pair could hand the HAL a stale slot. */
+	local_irq_save(flags);
+	count = nvt_lenovo_count;
+	index = nvt_lenovo_index;
+	local_irq_restore(flags);
+
+	memset(nvt_lenovo_out, 0, 0x288);
+	nvt_lenovo_out[0] = count;
+	if (count) {
+		/* stock start-slot logic: slot=(index+0x10)&0x1f, but
+		 * count<0x10 reads from slot 0. */
+		u8 slot = (index + 0x10) & 0x1f;
+		u32 i;
+
+		if (count < 0x10)
+			slot = 0;
+
+		for (i = 0; i < count; i++) {
+			memcpy(nvt_lenovo_out + 8 + i * 0x28,
+			       &nvt_lenovo_buf[slot][0], 0x28);
+			slot = (slot == 0x1f) ? 0 : slot + 1;
+		}
+	}
+
+	if (access_ok(VERIFY_WRITE, (void __user *)arg, 0x288))
+		ret = copy_to_user((void __user *)arg, nvt_lenovo_out,
+				   0x288) ? -EFAULT : 0;
 	return ret;
 }
 
@@ -3177,13 +3192,20 @@ irqreturn_t nvt_ts_work_func(int irq, void *dev_id)
 				u16 pen_y = ((u16)point_data[0x45] << 8) |
 					    point_data[0x46];
 				/* TASK-081 D95: stock work_func 0x8adbc40-24 maps
-				 * pressure to buf[0x48]<<8|buf[0x47] and the
+				 * pressure to buf[0x47]<<8|buf[0x48] and the
 				 * signed tilts to buf[0x49]/buf[0x4a] - the
 				 * rebuild had pressure and tilt swapped, so
 				 * the hover tilt stream keyed BTN_TOUCH down
 				 * and the cursor drew while hovering. */
-				u16 pen_pressure = ((u16)point_data[0x48] << 8) |
-						   point_data[0x47];
+				/* TASK-103 D1 (re-decompile 0x8adbc4c/0x8adbc78/0x8adbc7c):
+				 * stock pressure = ldurh w11,[sp,#0x67] ; lsl x9,x11,#0x30 ;
+				 * rev x19,x9  =>  buf[0x47]<<8 | buf[0x48] (big-endian, same
+				 * shape as X/Y/distance). The rebuild had the bytes swapped:
+				 * live pressure read 0x190b-0x360b where the true value is
+				 * 0x0b19-0x0b36 (2841-2870; stock magnitude 2089-2258), which
+				 * saturated the 0xfff abs range and killed pressure control. */
+				u16 pen_pressure = ((u16)point_data[0x47] << 8) |
+						   point_data[0x48];
 				s8 pen_tilt_x = point_data[0x49];
 				s8 pen_tilt_y = point_data[0x4a];
 				u16 pen_distance = ((u16)point_data[0x4b] << 8) |
