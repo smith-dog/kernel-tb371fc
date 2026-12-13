@@ -43,8 +43,35 @@ KernelSU (backslashxx fork, master-synced to v3.3.1+ / 32704) runs as an **LKM**
 (loadable module) — fully decoupled from the kernel image, so KernelSU
 upgrades never require a kernel rebuild.
 
+> **v2.3 起 KernelSU 已从本仓库移除，Root 改用 APatch —— 见下文「Root 方案变更」。**
+
 
 ---
+
+## ⚠️ Root 方案变更：KernelSU → APatch（v2.3 起）
+
+**为什么换**：本项目一直跟踪的 **backslashxx/KernelSU** 已停止维护（仓库已 404），
+而根上游 **tiann/KernelSU** 自 v1.0 起官方不再支持非 GKI 内核（最后支持版本 v0.9.5），
+4.19 这条线没有可继续同步的上游。
+
+**v2.3 做了什么**：
+
+- **彻底移除 KernelSU**：`drivers/kernelsu/`（103 个文件）、`drivers/ksu_sym.c`、
+  死副本 `tb371fc/ksu_sym.c` 已删除；`drivers/Makefile` / `drivers/Kconfig` 的接线已去掉；
+  4 个 config 基线 `tb371fc/config-{n86,v2.0,v2.1,v2.2}.txt` 统一为 `# CONFIG_KSU is not set`
+  → **纯内核**（Image 内无 `kernelsu` 字符串、vmlinux 无 ksu 符号、ramdisk 无 `kernelsu.ko`）。
+- **Root 改用 APatch / KernelPatch**：KernelPatch 声明支持 arm64、Linux 3.18–6.6（理论值），
+  只要求 `CONFIG_KALLSYMS=y`（本树 `KALLSYMS` / `KALLSYMS_ALL` / `KALLSYMS_BASE_RELATIVE` 全开）。
+  用 APatch 管理器修补 boot 镜像取 root。
+- **保留**：`fs/namespace.c` 里为 KSU 加的 `can_umount` / `path_umount` 4.20 回移属于通用内核能力，
+  未删除（仅注释提到 KSU）。
+
+**产物**：
+
+- `boot-t105-pure-20261213.img` — 纯内核 boot 镜像（无 root，**必须先用 APatch 管理器修补再刷**，
+  直接刷会没有 root）。
+- `apatch_patched_11307_0.14.0_sjva.img` — 已用 APatch 0.14.0 修补好的镜像示例
+  （任何人都能刷到自己的 TB371FC 上取 root；superkey 本身不以明文存在镜像里）。
 
 ## 这是什么 / What is this
 
