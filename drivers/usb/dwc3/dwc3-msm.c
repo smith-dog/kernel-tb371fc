@@ -39,7 +39,6 @@
 #include <linux/extcon.h>
 #include <linux/reset.h>
 #include <linux/clk/qcom.h>
-#include <linux/get_otg_id.h>
 
 #include "power.h"
 #include "core.h"
@@ -124,7 +123,6 @@ MODULE_PARM_DESC(bc12_compliance, "Disable sending dp pulse for CDP");
 #define DWC3_GEVNTADRHI_EVNTADRHI_GSI_EN(n)	(n << 22)
 #define DWC3_GEVNTADRHI_EVNTADRHI_GSI_IDX(n)	(n << 16)
 #define DWC3_GEVENT_TYPE_GSI			0x3
-int otg_state = 1;
 
 enum usb_gsi_reg {
 	GENERAL_CFG_REG,
@@ -672,14 +670,6 @@ int msm_dwc3_reset_dbm_ep(struct usb_ep *ep)
 	return __dwc3_msm_dbm_ep_reset(mdwc, dep);
 }
 EXPORT_SYMBOL(msm_dwc3_reset_dbm_ep);
-
-int get_otg_state(char *str)
-{
-        get_option(&str, &otg_state);
-        printk("otg_state = %d\n", otg_state);
-        return 1;
-}
-EXPORT_SYMBOL(get_otg_state);
 
 /**
  * Helper function.
@@ -3561,48 +3551,6 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 
 static DEVICE_ATTR_RW(mode);
 
-static ssize_t otg_enable_store(struct device *dev, struct device_attribute *attr,
-                const char *buf, size_t count)
-{
-	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
-
-	if (sysfs_streq(buf, "1")) {
-		mdwc->vbus_active = false;
-		mdwc->id_state = DWC3_ID_GROUND;
-		otg_state = 0;
-	} else if (sysfs_streq(buf, "0")) {
-		if (typec_attached && !typec_stat) {
-			mdwc->vbus_active = true;
-			mdwc->id_state = DWC3_ID_FLOAT;
-			otg_state = 1;
-		} else {
-			mdwc->vbus_active = false;
-			mdwc->id_state = DWC3_ID_FLOAT;
-			otg_state = 1;
-		}
-	} else {
-		mdwc->vbus_active = false;
-		mdwc->id_state = DWC3_ID_FLOAT;
-		otg_state = 1;
-	}
-
-	dwc3_ext_event_notify(mdwc);
-
-	return count;
-}
-
-static ssize_t otg_enable_show(struct device *dev, struct device_attribute *attr,
-                char *buf)
-{
-
-        if (0 == otg_state)
-               return snprintf(buf, PAGE_SIZE, "y\n");
-        else
-               return snprintf(buf, PAGE_SIZE, "n\n");
-
-}
-
-static DEVICE_ATTR_RW(otg_enable);
 
 static void msm_dwc3_perf_vote_work(struct work_struct *w);
 
@@ -3793,9 +3741,6 @@ static void dwc3_msm_psy_update(struct dwc3_msm *mdwc)
 {
 	union power_supply_propval val;
 
-	if (1 != otg_state)
-		return;
-
 	if (!mdwc->usb_psy) {
 		mdwc->usb_psy = power_supply_get_by_name("usb");
 		if (!mdwc->usb_psy) {
@@ -3822,8 +3767,6 @@ static int dwc3_msm_psy_nb(struct notifier_block *nb, unsigned long event,
 	if (!psy || !psy->desc || !psy->desc->name ||
 			strcmp(psy->desc->name, "usb"))
 		return NOTIFY_OK;
-	if (1 != otg_state)
-		return NOTIFY_OK;
 	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &val))
 		return NOTIFY_OK;
 
@@ -3836,8 +3779,6 @@ static void dwc3_msm_psy_work(struct work_struct *w)
 {
 	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm, psy_work.work);
 
-	if (1 != otg_state)
-		return;
 	dwc3_msm_psy_update(mdwc);
 }
 
@@ -4218,7 +4159,6 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	device_create_file(&pdev->dev, &dev_attr_speed);
 	device_create_file(&pdev->dev, &dev_attr_usb_compliance_mode);
 	device_create_file(&pdev->dev, &dev_attr_bus_vote);
-    device_create_file(&pdev->dev, &dev_attr_otg_enable);
 
 	mdwc->psy_nb.notifier_call = dwc3_msm_psy_nb;
 	ret = power_supply_reg_notifier(&mdwc->psy_nb);
@@ -5101,7 +5041,6 @@ static struct platform_driver dwc3_msm_driver = {
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("DesignWare USB3 MSM Glue Layer");
 
-__setup("androidboot.otgdis=", get_otg_state);
 
 static int dwc3_msm_init(void)
 {
