@@ -19,7 +19,6 @@
 #include <linux/init.h>
 #include <linux/string.h>
 #endif
-#include <linux/get_otg_id.h>
 #include "smb5-lib.h"
 #include "smb5-reg.h"
 #include "schgm-flash.h"
@@ -54,8 +53,6 @@ static int smblib_get_prop_typec_mode(struct smb_charger *chg);
 extern int usb_is_plugin(bool enabled);
 bool usb_in;
 int usb_status = 0;
-u8 typec_stat = 0;
-bool typec_attached = false;
 
 int smblib_read_usb_status(void)
 {
@@ -6780,7 +6777,6 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 	}
 
 	attached = !!(stat & TYPEC_ATTACH_DETACH_STATE_BIT);
-    typec_attached = attached;
 
 	if (attached) {
 		smblib_lpd_clear_ra_open_work(chg);
@@ -6791,7 +6787,6 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 				rc);
 			return IRQ_HANDLED;
 		}
-        typec_stat = stat & SNK_SRC_MODE_BIT;
 
 		if (smblib_get_prop_dfp_mode(chg) ==
 				POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER) {
