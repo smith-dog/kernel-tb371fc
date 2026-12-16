@@ -1,6 +1,6 @@
 # TB371FC Custom Kernel — 4.19.325-perf++
 
-联想小新 Pad Pro 12.7 2021（TB371FC，高通 SM8250/kona）的自定义内核。
+联想小新 Pad Pro 12.7 2023（TB371FC，高通 SM8250/kona）的自定义内核。
 基于联想 GPL 公开源码 + 完整 bring-up 补丁集。**v1.5 起 WiFi/音频/加速等
 全部驱动内建进内核镜像，功能开箱即用：刷入一个镜像即完成全部安装，无需
 任何载荷包或后续步骤。** KernelSU 以 LKM（可加载模块）形态运行，与内核
@@ -35,7 +35,7 @@ CONFIG_EXTRA_FIRMWARE 内建）；新增 stereo 控件 `TFA_CHIP_SELECTOR` 与 c
 backslashxx 上游 **v3.3.1+**（145 提交；fork 的 boot v1/v2 修补支持保留；
 内核侧补两个符号导出与 path_umount 4.20 回移）。发布构建 **#743**。
 
-**A custom kernel for the Lenovo Xiaoxin Pad Pro 12.7 2021 (TB371FC,
+**A custom kernel for the Lenovo Xiaoxin Pad Pro 12.7 2023 (TB371FC,
 Qualcomm SM8250/kona)**, built from the official Lenovo GPL source dump
 plus a full bring-up patch series. v2.0 additionally adopts the whole
 linux-stable range **v4.19.157 → v4.19.325** into this vendor tree.
