@@ -3723,6 +3723,8 @@ static int dwc_dpdm_cb(struct notifier_block *nb, unsigned long evt, void *p)
  */
 static void dwc3_msm_psy_apply(struct dwc3_msm *mdwc, bool present)
 {
+	if (mdwc->id_state != DWC3_ID_FLOAT)
+		return;
 	if (present == mdwc->vbus_active)
 		return;
 
@@ -3766,6 +3768,8 @@ static int dwc3_msm_psy_nb(struct notifier_block *nb, unsigned long event,
 
 	if (!psy || !psy->desc || !psy->desc->name ||
 			strcmp(psy->desc->name, "usb"))
+		return NOTIFY_OK;
+	if (mdwc->id_state != DWC3_ID_FLOAT)
 		return NOTIFY_OK;
 	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &val))
 		return NOTIFY_OK;
