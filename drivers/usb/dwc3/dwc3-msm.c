@@ -313,6 +313,8 @@ struct dwc3_msm {
 	u32			bus_perf_client;
 	struct msm_bus_scale_pdata	*bus_scale_table;
 	struct power_supply	*usb_psy;
+	struct notifier_block	psy_nb;
+	struct delayed_work	psy_work;
 	struct work_struct	vbus_draw_work;
 	bool			in_host_mode;
 	bool			in_device_mode;
@@ -3763,6 +3765,82 @@ static int dwc_dpdm_cb(struct notifier_block *nb, unsigned long evt, void *p)
 
 	return NOTIFY_OK;
 }
+
+/*
+ * TASK-110 (issue #2): VBUS tracking through the PMIC "usb" power supply.
+ *
+ * On units whose PMIC classifies the PC cable as Debug Accessory, the charger
+ * driver never reports attach/detach through extcon, so the gadget state
+ * machine only learns about VBUS from here (POWER_SUPPLY_PROP_PRESENT).
+ */
+static void dwc3_msm_psy_apply(struct dwc3_msm *mdwc, bool present)
+{
+	if (present == mdwc->vbus_active)
+		return;
+
+	mdwc->vbus_active = present;
+	if (present) {
+		mdwc->id_state = DWC3_ID_FLOAT;
+		set_bit(ID, &mdwc->inputs);
+		set_bit(B_SESS_VLD, &mdwc->inputs);
+	} else {
+		clear_bit(B_SESS_VLD, &mdwc->inputs);
+	}
+	queue_delayed_work(mdwc->sm_usb_wq, &mdwc->sm_work, 0);
+}
+
+static void dwc3_msm_psy_update(struct dwc3_msm *mdwc)
+{
+	union power_supply_propval val;
+
+	if (1 != otg_state)
+		return;
+
+	if (!mdwc->usb_psy) {
+		mdwc->usb_psy = power_supply_get_by_name("usb");
+		if (!mdwc->usb_psy) {
+			dev_dbg(mdwc->dev, "usb psy not available yet\n");
+			return;
+		}
+	}
+
+	if (power_supply_get_property(mdwc->usb_psy,
+			POWER_SUPPLY_PROP_PRESENT, &val))
+		return;
+
+	dwc3_msm_psy_apply(mdwc, !!val.intval);
+}
+
+static int dwc3_msm_psy_nb(struct notifier_block *nb, unsigned long event,
+		void *data)
+{
+	struct dwc3_msm *mdwc = container_of(nb, struct dwc3_msm, psy_nb);
+	struct power_supply *psy = data;
+	union power_supply_propval val;
+	bool present;
+
+	if (!psy || !psy->desc || !psy->desc->name ||
+			strcmp(psy->desc->name, "usb"))
+		return NOTIFY_OK;
+	if (1 != otg_state)
+		return NOTIFY_OK;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &val))
+		return NOTIFY_OK;
+
+	present = !!val.intval;
+	dwc3_msm_psy_apply(mdwc, present);
+	return NOTIFY_OK;
+}
+
+static void dwc3_msm_psy_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm, psy_work.work);
+
+	if (1 != otg_state)
+		return;
+	dwc3_msm_psy_update(mdwc);
+}
+
 static int dwc3_msm_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node, *dwc3_node;
@@ -4131,22 +4209,6 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 			dwc->vbus_active = true;
 			break;
 		}
-        
-        if (0 == otg_state) {
-			//enable otg
-			mdwc->vbus_active = false;
-			mdwc->id_state = DWC3_ID_GROUND;
-		} else if (1 == otg_state) {
-			if (typec_attached && !typec_stat) {
-				mdwc->vbus_active = true;
-				mdwc->id_state = DWC3_ID_FLOAT;
-			} else {
-				mdwc->vbus_active = false;
-				mdwc->id_state = DWC3_ID_FLOAT;
-			}
-		} else {
-			// do nothing
-		}
 
 		dwc3_ext_event_notify(mdwc);
 	}
@@ -4157,6 +4219,15 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	device_create_file(&pdev->dev, &dev_attr_usb_compliance_mode);
 	device_create_file(&pdev->dev, &dev_attr_bus_vote);
     device_create_file(&pdev->dev, &dev_attr_otg_enable);
+
+	mdwc->psy_nb.notifier_call = dwc3_msm_psy_nb;
+	ret = power_supply_reg_notifier(&mdwc->psy_nb);
+	if (ret)
+		dev_err(&pdev->dev,
+			"failed to register usb psy notifier: %d\n", ret);
+
+	INIT_DELAYED_WORK(&mdwc->psy_work, dwc3_msm_psy_work);
+	schedule_delayed_work(&mdwc->psy_work, msecs_to_jiffies(5000));
 
 	return 0;
 
@@ -4179,6 +4250,9 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 	int ret_pm;
 
 	device_remove_file(&pdev->dev, &dev_attr_mode);
+
+	power_supply_unreg_notifier(&mdwc->psy_nb);
+	cancel_delayed_work_sync(&mdwc->psy_work);
 
 	if (mdwc->dpdm_nb.notifier_call) {
 		regulator_unregister_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb);
