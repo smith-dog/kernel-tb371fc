@@ -139,6 +139,14 @@ static inline char *portspeed(struct usb_hub *hub, int portstatus)
 		return "12 Mb/s";
 }
 
+static int usb_speed;
+
+int export_usb_speed(void)
+{
+	return usb_speed;
+}
+EXPORT_SYMBOL(export_usb_speed);
+
 /* Note that hdev or one of its children must be locked! */
 struct usb_hub *usb_hub_to_struct_hub(struct usb_device *hdev)
 {
@@ -1743,6 +1751,7 @@ static void hub_disconnect(struct usb_interface *intf)
 	if (hub->quirk_disable_autosuspend)
 		usb_autopm_put_interface(intf);
 
+	usb_speed = 0;
 	kref_put(&hub->kref, hub_release);
 }
 
@@ -4932,8 +4941,10 @@ hub_port_init(struct usb_hub *hub, struct usb_device *udev, int port1,
 	if (hcd->driver->update_device)
 		hcd->driver->update_device(hcd, udev);
 	hub_set_initial_usb2_lpm_policy(udev);
+	usb_speed = udev->speed;
 fail:
 	if (retval) {
+		usb_speed = udev->speed;
 		hub_port_disable(hub, port1, 0);
 		update_devnum(udev, devnum);	/* for disconnect processing */
 	}

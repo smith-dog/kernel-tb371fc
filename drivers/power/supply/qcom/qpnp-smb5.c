@@ -20,9 +20,11 @@
 #include <linux/iio/consumer.h>
 #include <linux/pmic-voter.h>
 #include <linux/usb/typec.h>
+#include <linux/usb.h>
 #include "smb5-reg.h"
 #include "smb5-lib.h"
 #include "schgm-flash.h"
+#include "mm8013c06_battery.h"
 #include <linux/of_gpio.h>
 
 static struct smb_params smb5_pmi632_params = {
@@ -113,7 +115,7 @@ static struct smb_params smb5_pm8150b_params = {
 		.name   = "fast charge current",
 		.reg    = CHGR_FAST_CHARGE_CURRENT_CFG_REG,
 		.min_u  = 0,
-		.max_u  = 8000000,
+		.max_u  = 3000000,
 		.step_u = 50000,
 	},
 	.fv			= {
@@ -156,7 +158,7 @@ static struct smb_params smb5_pm8150b_params = {
 		.reg    = DCDC_CFG_REF_MAX_PSNS_REG,
 		.min_u  = 0,
 		.max_u  = DCIN_ICL_MAX_UA,
-		.step_u = 79200,
+		.step_u = 50000,
 	},
 	.jeita_cc_comp_hot	= {
 		.name	= "jeita fcc reduction",
@@ -227,6 +229,9 @@ struct smb5 {
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
 };
+
+static int smb5_configure_iterm_thresholds(struct smb5 *chip);
+static int smb5_configure_recharging(struct smb5 *chip);
 
 static int __debug_mask;
 
@@ -386,6 +391,22 @@ static int smb5_chg_config_init(struct smb5 *chip)
 	if (of_property_read_bool(node, "qcom,disable-fcc-restriction"))
 		chg->main_fcc_max = -EINVAL;
 
+	chg->hq_conn_temp_high_gpio = of_get_named_gpio_flags(node,
+			"qcom,chg-control-gpio", 0, NULL);
+	if ((u32)chg->hq_conn_temp_high_gpio > 0x4ff) {
+		pr_err("conn therm gpio %d is not valid\n",
+				chg->hq_conn_temp_high_gpio);
+	} else {
+		int gpio_rc;
+
+		gpio_rc = devm_gpio_request_one(chg->dev,
+				chg->hq_conn_temp_high_gpio, 0,
+				"chg-control-gpio");
+		if (gpio_rc < 0)
+			pr_err("failed to request gpio %d, error %d\n",
+				chg->hq_conn_temp_high_gpio, gpio_rc);
+	}
+
 out:
 	of_node_put(revid_dev_node);
 	return rc;
@@ -455,6 +476,9 @@ static int smb5_parse_dt_misc(struct smb5 *chip, struct device_node *node)
 		chip->dt.sec_charger_config == POWER_SUPPLY_CHARGER_SEC_PL ||
 		chip->dt.sec_charger_config == POWER_SUPPLY_CHARGER_SEC_CP_PL;
 
+	chg->lenovo_jeita = of_property_read_bool(node, "lenovo,jeita_enable");
+	pr_err("lenovo_jeita :%d", chg->lenovo_jeita);
+
 	chg->step_chg_enabled = of_property_read_bool(node,
 				"qcom,step-charging-enable");
 
@@ -498,6 +522,24 @@ static int smb5_parse_dt_misc(struct smb5 *chip, struct device_node *node)
 				"qcom,thermal-mitigation",
 				chg->thermal_mitigation,
 				chg->thermal_levels);
+		if (rc < 0) {
+			dev_err(chg->dev,
+				"Couldn't read threm limits rc = %d\n", rc);
+			return rc;
+		}
+	}
+	if (of_find_property(node, "qcom,pd-thermal-mitigation",
+				&byte_len)) {
+		chg->pd_thermal_mitigation = devm_kzalloc(chg->dev,
+			byte_len, GFP_KERNEL);
+		if (chg->pd_thermal_mitigation == NULL)
+			return -ENOMEM;
+
+		chg->pd_thermal_levels = byte_len / sizeof(u32);
+		rc = of_property_read_u32_array(node,
+				"qcom,pd-thermal-mitigation",
+				chg->pd_thermal_mitigation,
+				chg->pd_thermal_levels);
 		if (rc < 0) {
 			dev_err(chg->dev,
 				"Couldn't read threm limits rc = %d\n", rc);
@@ -585,13 +627,13 @@ static int smb5_parse_dt_misc(struct smb5 *chip, struct device_node *node)
 
 	of_property_read_u32(node, "qcom,fcc-step-delay-ms",
 					&chg->chg_param.fcc_step_delay_ms);
-	if (chg->chg_param.fcc_step_delay_ms <= 0)
+	if (chg->chg_param.fcc_step_delay_ms == 0)
 		chg->chg_param.fcc_step_delay_ms =
 					DEFAULT_FCC_STEP_UPDATE_DELAY_MS;
 
 	of_property_read_u32(node, "qcom,fcc-step-size-ua",
 					&chg->chg_param.fcc_step_size_ua);
-	if (chg->chg_param.fcc_step_size_ua <= 0)
+	if (chg->chg_param.fcc_step_size_ua == 0)
 		chg->chg_param.fcc_step_size_ua = DEFAULT_FCC_STEP_SIZE_UA;
 
 	/*
@@ -603,35 +645,25 @@ static int smb5_parse_dt_misc(struct smb5 *chip, struct device_node *node)
 
 	of_property_read_u32(node, "qcom,hvdcp3-max-icl-ua",
 					&chg->chg_param.hvdcp3_max_icl_ua);
-	if (chg->chg_param.hvdcp3_max_icl_ua <= 0)
+	if (chg->chg_param.hvdcp3_max_icl_ua == 0)
 		chg->chg_param.hvdcp3_max_icl_ua = MICRO_3PA;
 
 	of_property_read_u32(node, "qcom,hvdcp2-max-icl-ua",
 					&chg->chg_param.hvdcp2_max_icl_ua);
-	if (chg->chg_param.hvdcp2_max_icl_ua <= 0)
+	if (chg->chg_param.hvdcp2_max_icl_ua == 0)
 		chg->chg_param.hvdcp2_max_icl_ua = MICRO_3PA;
+
+	of_property_read_u32(node, "qcom,hvdcp2-12v-max-icl-ua",
+					&chg->chg_param.hvdcp2_12v_max_icl_ua);
+	if (chg->chg_param.hvdcp2_12v_max_icl_ua == 0)
+		chg->chg_param.hvdcp2_12v_max_icl_ua =
+			chg->chg_param.hvdcp2_max_icl_ua;
 
 	/* Used only in Adapter CV mode of operation */
 	of_property_read_u32(node, "qcom,qc4-max-icl-ua",
 					&chg->chg_param.qc4_max_icl_ua);
-	if (chg->chg_param.qc4_max_icl_ua <= 0)
+	if (chg->chg_param.qc4_max_icl_ua == 0)
 		chg->chg_param.qc4_max_icl_ua = MICRO_4PA;
-
-	chg->hq_conn_temp_high_gpio = of_get_named_gpio_flags(node,
-			"qcom,chg-control-gpio", 0, NULL);
-	if ((u32)chg->hq_conn_temp_high_gpio > 0x4ff) {
-		pr_err("conn therm gpio %d is not valid\n",
-				chg->hq_conn_temp_high_gpio);
-	} else {
-		rc = devm_gpio_request_one(chg->dev,
-				chg->hq_conn_temp_high_gpio, 0,
-				"chg-control-gpio");
-		if (rc < 0)
-			pr_err("failed to request gpio %d, error %d\n",
-				chg->hq_conn_temp_high_gpio, rc);
-	}
-	chg->lenovo_jeita = of_property_read_bool(node, "lenovo,jeita_enable");
-		pr_err( "lenovo_jeita :%d", chg->lenovo_jeita);
 
 	return 0;
 }
@@ -869,6 +901,7 @@ static enum power_supply_property smb5_usb_props[] = {
 	POWER_SUPPLY_PROP_PD_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_TYPE,
+	POWER_SUPPLY_PROP_USB_OTG,
 	POWER_SUPPLY_PROP_TYPEC_MODE,
 	POWER_SUPPLY_PROP_TYPEC_POWER_ROLE,
 	POWER_SUPPLY_PROP_TYPEC_CC_ORIENTATION,
@@ -907,7 +940,6 @@ static enum power_supply_property smb5_usb_props[] = {
 	POWER_SUPPLY_PROP_APSD_TIMEOUT,
 	POWER_SUPPLY_PROP_CHARGER_STATUS,
 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_SETTLED,
-	POWER_SUPPLY_PROP_CP_ENABLE,
 };
 
 static int smb5_usb_get_prop(struct power_supply *psy,
@@ -950,6 +982,9 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
 		val->intval = POWER_SUPPLY_TYPE_USB_PD;
+		break;
+	case POWER_SUPPLY_PROP_USB_OTG:
+		val->intval = export_usb_speed();
 		break;
 	case POWER_SUPPLY_PROP_REAL_TYPE:
 		val->intval = chg->real_charger_type;
@@ -1091,10 +1126,6 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 				val->intval = (buff[1] << 8 | buff[0]) * 1038;
 		}
 		break;
-	case POWER_SUPPLY_PROP_CP_ENABLE:
-		val->intval = 0;
-		break;
-
 	default:
 		pr_err("get prop %d is not supported in usb\n", psp);
 		rc = -EINVAL;
@@ -1187,7 +1218,7 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_APSD_RERUN:
 		del_timer_sync(&chg->apsd_timer);
 		chg->apsd_ext_timeout = false;
-		smblib_rerun_apsd_if_required(chg);
+		smblib_rerun_apsd(chg);
 		break;
 #ifdef CONFIG_SPINEL_CHARGER
 	case POWER_SUPPLY_PROP_FORCE_5V:
@@ -1198,9 +1229,6 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		rc = smblib_enable_sw_term(chg, val->intval);
 		break;
 #endif
-	case POWER_SUPPLY_PROP_CP_ENABLE:
-		smblib_set_smb_en(chg, val->intval);
-		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
 		rc = -EINVAL;
@@ -1460,6 +1488,42 @@ static int smb5_usb_main_get_prop(struct power_supply *psy,
 	return rc;
 }
 
+static bool is_pd_hot_temp_chg(struct smb_charger *chg)
+{
+	union power_supply_propval pval = {0, };
+	int fcc_ua;
+
+	if (!chg->usb_psy || !chg->batt_psy)
+		return false;
+
+	if (!chg->cp_disable_votable) {
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+		if (!chg->cp_disable_votable)
+			return false;
+	}
+
+	if (!chg->fcc_votable) {
+		chg->fcc_votable = find_votable("FCC");
+		if (!chg->fcc_votable)
+			return false;
+	}
+
+	power_supply_get_property(chg->usb_psy,
+					POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
+	if (pval.intval) {
+		fcc_ua = get_effective_result(chg->fcc_votable);
+		if (fcc_ua < 3000001) {
+			power_supply_get_property(chg->batt_psy,
+						POWER_SUPPLY_PROP_STATUS, &pval);
+			if (pval.intval == POWER_SUPPLY_STATUS_CHARGING)
+				return get_effective_result(
+						chg->cp_disable_votable) != 0;
+		}
+	}
+
+	return false;
+}
+
 static int smb5_usb_main_set_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		const union power_supply_propval *val)
@@ -1525,27 +1589,33 @@ static int smb5_usb_main_set_prop(struct power_supply *psy,
 		rerun_election(chg->fcc_votable);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_FCC:
-		vote_override(chg->fcc_main_votable, CC_MODE_VOTER,
-				(val->intval < 0) ? false : true, val->intval);
-		if (val->intval >= 0)
-			chg->chg_param.forced_main_fcc = val->intval;
-		/*
-		 * Remove low vote on FCC_MAIN, for WLS, to allow FCC_MAIN to
-		 * rise to its full value.
-		 */
-		if (val->intval < 0)
-			vote(chg->fcc_main_votable, WLS_PL_CHARGING_VOTER,
+		if (!is_pd_hot_temp_chg(chg) || val->intval != 200000) {
+			vote_override(chg->fcc_main_votable, CC_MODE_VOTER,
+					(val->intval < 0) ? false : true,
+					val->intval);
+			if (val->intval >= 0)
+				chg->chg_param.forced_main_fcc = val->intval;
+			/*
+			 * Remove low vote on FCC_MAIN, for WLS, to allow FCC_MAIN to
+			 * rise to its full value.
+			 */
+			if (val->intval < 0)
+				vote(chg->fcc_main_votable, WLS_PL_CHARGING_VOTER,
 								false, 0);
-		/* Main FCC updated re-calculate FCC */
-		rerun_election(chg->fcc_votable);
+			/* Main FCC updated re-calculate FCC */
+			rerun_election(chg->fcc_votable);
+		}
 		break;
 	case POWER_SUPPLY_PROP_FORCE_MAIN_ICL:
-		vote_override(chg->usb_icl_votable, CC_MODE_VOTER,
-				(val->intval < 0) ? false : true, val->intval);
-		/* Main ICL updated re-calculate ILIM */
-		if (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
-			real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)
-			rerun_election(chg->fcc_votable);
+		if (!is_pd_hot_temp_chg(chg) || val->intval != 200000) {
+			vote_override(chg->usb_icl_votable, CC_MODE_VOTER,
+					(val->intval < 0) ? false : true,
+					val->intval);
+			/* Main ICL updated re-calculate ILIM */
+			if (real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+			    real_chg_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)
+				rerun_election(chg->fcc_votable);
+		}
 		break;
 	case POWER_SUPPLY_PROP_COMP_CLAMP_LEVEL:
 		rc = smb5_set_prop_comp_clamp_level(chg, val);
@@ -1657,7 +1727,7 @@ static int smb5_dc_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_dc_voltage_max(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_REAL_TYPE:
-		val->intval = POWER_SUPPLY_TYPE_POGO;
+		val->intval = POWER_SUPPLY_TYPE_WIRELESS;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_REGULATION:
 		rc = smblib_get_prop_voltage_wls_output(chg, val);
@@ -1723,7 +1793,7 @@ static int smb5_dc_prop_is_writeable(struct power_supply *psy,
 
 static const struct power_supply_desc dc_psy_desc = {
 	.name = "dc",
-	.type = POWER_SUPPLY_TYPE_POGO,
+	.type = POWER_SUPPLY_TYPE_WIRELESS,
 	.properties = smb5_dc_props,
 	.num_properties = ARRAY_SIZE(smb5_dc_props),
 	.get_property = smb5_dc_get_prop,
@@ -1785,19 +1855,20 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_RECHARGE_SOC,
-	POWER_SUPPLY_PROP_RECHARGE_MV,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_FORCE_RECHARGE,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
-	POWER_SUPPLY_PROP_CHARGING_ENABLED,
 #ifdef CONFIG_SPINEL_CHARGER
 	POWER_SUPPLY_PROP_MAIN_CHARGE_INFO,
+	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_CHARGE_DISABLE,
 	POWER_SUPPLY_PROP_BM_ENABLE,
 	POWER_SUPPLY_PROP_BM2_ENABLE,
 	POWER_SUPPLY_PROP_BP_ENABLE,
+#else
+	POWER_SUPPLY_PROP_MODEL_NAME,
 #endif
 };
 
@@ -1807,11 +1878,15 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		union power_supply_propval *val)
 {
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb5 *chip = (struct smb5 *)chg;
 	int rc = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		rc = smblib_get_prop_batt_status(chg, val);
+		if (val->intval == POWER_SUPPLY_STATUS_NOT_CHARGING &&
+		    chg->real_charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
 		rc = smblib_get_prop_batt_health(chg, val);
@@ -1850,15 +1925,14 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		val->intval = chg->sw_jeita_enabled;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		rc = smblib_get_prop_from_exfg(chg,
+		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, val);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = get_client_vote(chg->fv_votable,
-					      QNOVO_VOTER);
+					      LENOVO_JEITA_VOTER);
 		if (val->intval < 0)
-			val->intval = get_client_vote(chg->fv_votable,
-						      BATT_PROFILE_VOTER);
+			val->intval = LENOVO_JEITA_FV_UV_DEFAULT;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		val->intval = get_client_vote_locked(chg->fv_votable,
@@ -1873,7 +1947,7 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		val->intval = get_client_vote(chg->fcc_votable,
-					      BATT_PROFILE_VOTER);
+					      LENOVO_JEITA_VOTER);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		val->intval = get_effective_result(chg->fcc_votable);
@@ -1882,8 +1956,11 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_batt_iterm(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		rc = smblib_get_prop_from_exfg(chg,
+		if (chg->typec_mode != POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
+			rc = smblib_get_prop_from_bms(chg,
 						POWER_SUPPLY_PROP_TEMP, val);
+		else
+			val->intval = DEBUG_ACCESSORY_TEMP_DECIDEGC;
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -1913,11 +1990,11 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 				POWER_SUPPLY_PROP_CHARGE_COUNTER, val);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
-		rc = smblib_get_prop_from_exfg(chg,
+		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_CYCLE_COUNT, val);
 		break;
 	case POWER_SUPPLY_PROP_RECHARGE_SOC:
-		val->intval = chg->auto_recharge_soc;
+		val->intval = chip->dt.auto_recharge_vbat_mv;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_QNOVO_ENABLE:
 		val->intval = 0;
@@ -1931,37 +2008,31 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 					chg->qnovo_disable_votable);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		rc = smblib_get_prop_from_exfg(chg,
+		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_CHARGE_FULL, val);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_RECHARGE:
 		val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		rc = smblib_get_prop_from_exfg(chg,
+		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, val);
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
-		rc = smblib_get_prop_from_exfg(chg,
+		rc = smblib_get_prop_from_bms(chg,
 				POWER_SUPPLY_PROP_TIME_TO_FULL_NOW, val);
 		break;
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		val->intval = chg->fcc_stepper_enable;
 		break;
-	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		val->intval = get_effective_result(chg->chg_disable_votable);
-		if (val->intval < 0) /* no votes */
-			val->intval = 1;
-		else
-			val->intval = !val->intval;
-		break;
-	case POWER_SUPPLY_PROP_RECHARGE_MV:
-		val->intval = chg->recharge_mv;
-		break;
 #ifdef CONFIG_SPINEL_CHARGER
-	case POWER_SUPPLY_PROP_MAIN_CHARGE_INFO:
-		val->intval = POWER_SUPPLY_MAIN_CHARGEIC;
+	case POWER_SUPPLY_PROP_MAIN_CHARGE_INFO: {
+		unsigned int reg_val;
+		rc = regmap_read(chg->regmap,
+				BATTERY_CHARGER_STATUS_1_REG, &reg_val);
+		val->intval = (rc >= 0);
 		break;
+	}
 	case POWER_SUPPLY_PROP_BM_ENABLE:
 		val->intval = chg->bm_enable;
 		break;
@@ -1972,6 +2043,19 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		val->intval = chg->bp_enable;
 		break;
 #endif
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		switch (hq_batt_id_get()) {
+		case 1:
+			val->strval = "SWD";
+			break;
+		case 2:
+			val->strval = "SCUD";
+			break;
+		default:
+			val->strval = "Unknown";
+			break;
+		}
+		break;
 	default:
 		pr_err("batt power supply prop %d not supported\n", psp);
 		return -EINVAL;
@@ -1991,6 +2075,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 {
 	int rc = 0;
 	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	struct smb5 *chip = (struct smb5 *)chg;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -2048,7 +2133,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		if (chg->pl.psy)
 			power_supply_set_property(chg->pl.psy,
 				POWER_SUPPLY_PROP_SET_SHIP_MODE, val);
-		rc = smblib_set_prop_ship_mode(chg, val);
+		chg->ship_mode = 1;
 		break;
 	case POWER_SUPPLY_PROP_RERUN_AICL:
 		rc = smblib_run_aicl(chg, RERUN_AICL);
@@ -2065,32 +2150,8 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		power_supply_changed(chg->batt_psy);
 		break;
 	case POWER_SUPPLY_PROP_RECHARGE_SOC:
-		rc = smblib_set_prop_rechg_soc_thresh(chg, val);
-		break;
-	case POWER_SUPPLY_PROP_RECHARGE_MV:
-		/* program the auto-recharge VBAT threshold */
-		if (val->intval != -EINVAL) {
-			u32 temp = VBAT_TO_VRAW_ADC(val->intval);
-			chg->recharge_mv = val->intval;
-
-			temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
-			rc = smblib_batch_write(chg,
-				CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG, (u8 *)&temp, 2);
-			if (rc < 0) {
-				dev_err(chg->dev, "Couldn't configure ADC_RECHARGE_THRESHOLD REG rc=%d\n",
-					rc);
-				return rc;
-			}
-			/* Program the sample count for VBAT based recharge to 3 */
-			rc = smblib_masked_write(chg, CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
-						NO_OF_SAMPLE_FOR_RCHG,
-						2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
-			if (rc < 0) {
-				dev_err(chg->dev, "Couldn't configure CHGR_NO_SAMPLE_FOR_TERM_RCHG_CFG rc=%d\n",
-					rc);
-				return rc;
-			}
-		}
+		chip->dt.auto_recharge_vbat_mv = val->intval;
+		smb5_configure_recharging(chip);
 		break;
 	case POWER_SUPPLY_PROP_FORCE_RECHARGE:
 			/* toggle charging to force recharge */
@@ -2104,12 +2165,9 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		chg->fcc_stepper_enable = val->intval;
 		break;
-	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		vote(chg->chg_disable_votable, USER_VOTER,
-				!val->intval, 0);
-		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-		rc = smblib_set_prop_batt_iterm(chg, val);
+		chip->dt.term_current_thresh_hi_ma = val->intval;
+		smb5_configure_iterm_thresholds(chip);
 		break;
 #ifdef CONFIG_SPINEL_CHARGER
 	case POWER_SUPPLY_PROP_CHARGE_DISABLE:
@@ -2118,23 +2176,20 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_BM_ENABLE:
 		chg->bm_enable = !!val->intval;
 		if (chg->bm_enable)
-			queue_delayed_work(system_power_efficient_wq,
-					   &chg->battery_maintain_work,
-					   125);
+			queue_delayed_work_on(8, system_wq,
+					      &chg->battery_maintain_work, 125);
 		break;
 	case POWER_SUPPLY_PROP_BM2_ENABLE:
 		chg->bm2_enable = !!val->intval;
 		if (chg->bm2_enable)
-			queue_delayed_work(system_power_efficient_wq,
-					   &chg->battery_maintain_work,
-					   125);
+			queue_delayed_work_on(8, system_wq,
+					      &chg->battery_maintain_work, 125);
 		break;
 	case POWER_SUPPLY_PROP_BP_ENABLE:
 		chg->bp_enable = !!val->intval;
 		if (chg->bp_enable)
-			queue_delayed_work(system_power_efficient_wq,
-					   &chg->battery_protect_work,
-					   125);
+			queue_delayed_work_on(8, system_wq,
+					      &chg->battery_protect_work, 125);
 		break;
 #endif
 
@@ -2150,24 +2205,25 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 {
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+	case POWER_SUPPLY_PROP_CAPACITY:
+	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
 	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
-	case POWER_SUPPLY_PROP_CAPACITY:
-	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 	case POWER_SUPPLY_PROP_DP_DM:
-	case POWER_SUPPLY_PROP_RERUN_AICL:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMITED:
-	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
+	case POWER_SUPPLY_PROP_RERUN_AICL:
+	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 	case POWER_SUPPLY_PROP_DIE_HEALTH:
+	case POWER_SUPPLY_PROP_RECHARGE_SOC:
 #ifdef CONFIG_SPINEL_CHARGER
 	case POWER_SUPPLY_PROP_CHARGE_DISABLE:
 	case POWER_SUPPLY_PROP_BM_ENABLE:
 	case POWER_SUPPLY_PROP_BM2_ENABLE:
 	case POWER_SUPPLY_PROP_BP_ENABLE:
 #endif
-	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-	case POWER_SUPPLY_PROP_RECHARGE_MV:
 		return 1;
 	default:
 		break;
@@ -2317,7 +2373,7 @@ static int smb5_configure_typec(struct smb_charger *chg)
 	 */
 	if (chg->pd_not_supported && (val & TYPEC_LEGACY_CABLE_STATUS_BIT)) {
 		pval.intval = POWER_SUPPLY_TYPEC_PR_NONE;
-		smblib_set_prop_typec_power_role(chg, &pval);
+		rc = smblib_set_prop_typec_power_role(chg, &pval);
 		if (rc < 0) {
 			dev_err(chg->dev, "Couldn't disable TYPEC rc=%d\n", rc);
 			return rc;
@@ -2327,7 +2383,7 @@ static int smb5_configure_typec(struct smb_charger *chg)
 		msleep(50);
 
 		pval.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
-		smblib_set_prop_typec_power_role(chg, &pval);
+		rc = smblib_set_prop_typec_power_role(chg, &pval);
 		if (rc < 0) {
 			dev_err(chg->dev, "Couldn't enable TYPEC rc=%d\n", rc);
 			return rc;
@@ -2658,32 +2714,8 @@ static int smb5_configure_recharging(struct smb5 *chip)
 {
 	int rc = 0;
 	struct smb_charger *chg = &chip->chg;
-	struct power_supply *exfg_psy;
 	union power_supply_propval pval;
 	/* Configure VBATT-based or automatic recharging */
-
-	exfg_psy = power_supply_get_by_name("bq27541-0");
-	if (exfg_psy)
-		rc = power_supply_get_property(exfg_psy,
-				POWER_SUPPLY_PROP_GAUGE_VOLTAGE, &pval);
-	if (rc < 0) {
-		(void)0;
-	} else {
-		(void)0;
-		switch (pval.intval) {
-		case EXFG_STEP3_VOLTAGE_MV:
-			chip->dt.auto_recharge_vbat_mv = EXFG_STEP3_RECHARGE_VOLTAGE_MV;
-			break;
-		case EXFG_STEP2_VOLTAGE_MV:
-			chip->dt.auto_recharge_vbat_mv = EXFG_STEP2_RECHARGE_VOLTAGE_MV;
-			break;
-		case EXFG_STEP1_VOLTAGE_MV:
-			chip->dt.auto_recharge_vbat_mv = EXFG_STEP1_RECHARGE_VOLTAGE_MV;
-			break;
-		default:
-			break;
-		}
-	}
 
 	rc = smblib_masked_write(chg, CHGR_CFG2_REG, RECHG_MASK,
 				(chip->dt.auto_recharge_vbat_mv != -EINVAL) ?
@@ -2843,7 +2875,6 @@ static int smb5_init_connector_type(struct smb_charger *chg)
 		schgm_flash_init(chg);
 		smblib_rerun_apsd_if_required(chg);
 	}
-	smblib_rerun_apsd_if_required(chg);
 	return 0;
 
 }
@@ -2853,8 +2884,6 @@ static int smb5_init_hw(struct smb5 *chip)
 	struct smb_charger *chg = &chip->chg;
 	int rc;
 	u8 val = 0, mask = 0, buf[2] = {0};
-
-	chg->recharge_mv = 0;
 
 	if (chip->dt.no_battery)
 		chg->fake_capacity = 50;
@@ -2882,9 +2911,6 @@ static int smb5_init_hw(struct smb5 *chip)
 	smblib_get_charge_param(chg, &chg->param.usb_icl,
 				&chg->default_icl_ua);
 
-	chg->aicl_5v_threshold_mv = 4400;
-	smblib_set_charge_param(chg, &chg->param.aicl_5v_threshold,
-				chg->aicl_5v_threshold_mv);
 	smblib_get_charge_param(chg, &chg->param.aicl_5v_threshold,
 				&chg->default_aicl_5v_threshold_mv);
 	chg->aicl_5v_threshold_mv = chg->default_aicl_5v_threshold_mv;
@@ -3146,27 +3172,6 @@ static int smb5_init_hw(struct smb5 *chip)
 			return rc;
 		}
 	}
-	rc = smblib_masked_write(chg, DEBUG_ACCESS_SRN_CFG_REG,
-                       EN_DEBUG_ACCESS_SNK_BIT, EN_DEBUG_ACCESS_SNK_BIT);
-	if (rc < 0) {
-		(void)0;
-		return rc;
-	}
-	rc = smblib_masked_write(chg, DEBUG_ACCESS_SRN_CFG_REG,
-                       DAM_DIS_AICL_BIT, 0);
-	if (rc < 0) {
-		(void)0;
-		return rc;
-	}
-
-	/* config max vol of qc2.0 to 5v */
-	rc = smblib_masked_write(chg, HVDCP_PULSE_COUNT_MAX_REG,
-			HVDCP_PULSE_COUNT_MAX_QC2_MASK, HVDCP_PULSE_COUNT_MAX_QC2_5V);
-	if (rc < 0){
-		(void)0;
-		return rc;
-	}
-
 	return rc;
 }
 
@@ -3430,7 +3435,7 @@ static struct smb_irq_info smb5_irqs[] = {
 	[WDOG_SNARL_IRQ] = {
 		.name		= "wdog-snarl",
 		.handler	= wdog_snarl_irq_handler,
-		.wake		= false,
+		.wake		= true,
 	},
 	[WDOG_BARK_IRQ] = {
 		.name		= "wdog-bark",
@@ -3999,6 +4004,14 @@ static void smb5_shutdown(struct platform_device *pdev)
 	/* force enable and rerun APSD */
 	smblib_apsd_enable(chg, true);
 	smblib_hvdcp_exit_config(chg);
+
+	if (chg->ship_mode == 1) {
+		union power_supply_propval pval = {0, };
+
+		pr_err("smb5_shutdown, shipmode flag is true");
+		pval.intval = 1;
+		smblib_set_prop_ship_mode(chg, &pval);
+	}
 }
 
 static const struct of_device_id match_table[] = {

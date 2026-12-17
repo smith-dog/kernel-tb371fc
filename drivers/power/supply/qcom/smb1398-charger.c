@@ -18,6 +18,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/iio/consumer.h>
+#include <linux/string.h>
 
 /* Status register definition */
 #define PERPH0_REVISION4		0x2603
@@ -369,6 +370,8 @@ struct smb1398_chip {
 	bool			usb_present;
 };
 
+static int smb1398_update_ovp(struct smb1398_chip *chip);
+
 static int smb1398_read(struct smb1398_chip *chip, u16 reg, u8 *val)
 {
 	int rc = 0, value = 0;
@@ -401,6 +404,12 @@ static int smb1398_get_enable_status(struct smb1398_chip *chip)
 	int rc = 0;
 	u8 val;
 	bool switcher_en = false;
+
+	rc = smb1398_read(chip, PERPH1_LOCK_SPARE_REG, &val);
+	if (rc < 0)
+		return rc;
+
+	smb1398_update_ovp(chip);
 
 	rc = smb1398_read(chip, MODE_STATUS_REG, &val);
 	if (rc < 0)
@@ -645,7 +654,7 @@ static int smb1398_div2_cp_switcher_en(struct smb1398_chip *chip, bool en)
 
 	chip->switcher_en = en;
 
-	dev_dbg(chip->dev, "%s switcher\n", en ? "enable" : "disable");
+	dev_err(chip->dev, "%s switcher\n", en ? "enable" : "disable");
 	return rc;
 }
 
@@ -935,6 +944,7 @@ static enum power_supply_property div2_cp_master_props[] = {
 	POWER_SUPPLY_PROP_PARALLEL_MODE,
 	POWER_SUPPLY_PROP_PARALLEL_OUTPUT_MODE,
 	POWER_SUPPLY_PROP_MIN_ICL,
+	POWER_SUPPLY_PROP_SLAVE_CHARGE_INFO,
 };
 
 static int div2_cp_master_get_prop_suspended(struct smb1398_chip *chip,
@@ -976,20 +986,31 @@ static int div2_cp_master_get_prop_suspended(struct smb1398_chip *chip,
 	return 0;
 }
 
-#define DEFAULT_HVDCP3_MIN_ICL_UA 1000000
+#define DEFAULT_HVDCP3_MIN_ICL_UA 1500000
 static int smb1398_div2_cp_get_min_icl(struct smb1398_chip *chip)
 {
-	union power_supply_propval pval;
+	union power_supply_propval pval = {0};
 	int rc;
+	bool hvdcp = false;
 
-	/* Use max(dt_min_icl, 1A) for HVDCP3 */
 	if (chip->usb_psy) {
 		rc = power_supply_get_property(chip->usb_psy,
 			POWER_SUPPLY_PROP_REAL_TYPE, &pval);
-		if (rc >= 0 && (pval.intval == POWER_SUPPLY_TYPE_USB_HVDCP_3))
-			return max(chip->div2_cp_min_ilim_ua,
-				DEFAULT_HVDCP3_MIN_ICL_UA);
+		if (rc >= 0 && pval.intval == POWER_SUPPLY_TYPE_USB_HVDCP_3) {
+			hvdcp = true;
+		} else {
+			rc = power_supply_get_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
+			if (rc >= 0 && pval.intval >= 1)
+				hvdcp = true;
+		}
 	}
+
+	if (!hvdcp)
+		return chip->div2_cp_min_ilim_ua;
+
+	if (chip->div2_cp_min_ilim_ua <= DEFAULT_HVDCP3_MIN_ICL_UA)
+		return DEFAULT_HVDCP3_MIN_ICL_UA;
 
 	return chip->div2_cp_min_ilim_ua;
 }
@@ -1108,6 +1129,13 @@ static int div2_cp_master_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MIN_ICL:
 		val->intval = smb1398_div2_cp_get_min_icl(chip);
 		break;
+	case POWER_SUPPLY_PROP_SLAVE_CHARGE_INFO:
+	{
+		unsigned int status;
+		rc = regmap_read(chip->regmap, MODE_STATUS_REG, &status);
+		val->intval = (rc == 0) ? 2 : 0;
+		break;
+	}
 	default:
 		rc = -EINVAL;
 		break;
@@ -1200,7 +1228,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->batt_psy) {
 		chip->batt_psy = power_supply_get_by_name("battery");
 		if (!chip->batt_psy) {
-			dev_dbg(chip->dev, "Couldn't find battery psy\n");
+			dev_err(chip->dev, "Couldn't find battery psy\n");
 			return false;
 		}
 	}
@@ -1208,7 +1236,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->usb_psy) {
 		chip->usb_psy = power_supply_get_by_name("usb");
 		if (!chip->usb_psy) {
-			dev_dbg(chip->dev, "Couldn't find USB psy\n");
+			dev_err(chip->dev, "Couldn't find USB psy\n");
 			return false;
 		}
 	}
@@ -1216,7 +1244,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->dc_psy) {
 		chip->dc_psy = power_supply_get_by_name("dc");
 		if (!chip->dc_psy) {
-			dev_dbg(chip->dev, "Couldn't find DC psy\n");
+			dev_err(chip->dev, "Couldn't find DC psy\n");
 			return false;
 		}
 	}
@@ -1224,7 +1252,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->fcc_votable) {
 		chip->fcc_votable = find_votable("FCC");
 		if (!chip->fcc_votable) {
-			dev_dbg(chip->dev, "Couldn't find FCC voltable\n");
+			dev_err(chip->dev, "Couldn't find FCC voltable\n");
 			return false;
 		}
 	}
@@ -1232,7 +1260,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->fv_votable) {
 		chip->fv_votable = find_votable("FV");
 		if (!chip->fv_votable) {
-			dev_dbg(chip->dev, "Couldn't find FV voltable\n");
+			dev_err(chip->dev, "Couldn't find FV voltable\n");
 			return false;
 		}
 	}
@@ -1240,7 +1268,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->usb_icl_votable) {
 		chip->usb_icl_votable = find_votable("USB_ICL");
 		if (!chip->usb_icl_votable) {
-			dev_dbg(chip->dev, "Couldn't find USB_ICL voltable\n");
+			dev_err(chip->dev, "Couldn't find USB_ICL voltable\n");
 			return false;
 		}
 	}
@@ -1248,7 +1276,7 @@ static bool is_psy_voter_available(struct smb1398_chip *chip)
 	if (!chip->fcc_main_votable) {
 		chip->fcc_main_votable = find_votable("FCC_MAIN");
 		if (!chip->fcc_main_votable) {
-			dev_dbg(chip->dev, "Couldn't find FCC_MAIN voltable\n");
+			dev_err(chip->dev, "Couldn't find FCC_MAIN voltable\n");
 			return false;
 		}
 	}
@@ -1824,7 +1852,7 @@ static void smb1398_status_change_work(struct work_struct *work)
 		if (!chip->taper_work_running) {
 			chip->taper_work_running = true;
 			vote(chip->awake_votable, TAPER_VOTER, true, 0);
-			queue_work(system_long_wq, &chip->taper_work);
+			queue_work_on(8, system_long_wq, &chip->taper_work);
 		}
 	}
 out:
@@ -1850,7 +1878,7 @@ static int smb1398_notifier_cb(struct notifier_block *nb,
 		if (!chip->status_change_running) {
 			chip->status_change_running = true;
 			pm_stay_awake(chip->dev);
-			schedule_work(&chip->status_change_work);
+			queue_work_on(8, system_wq, &chip->status_change_work);
 		}
 		spin_unlock_irqrestore(&chip->status_change_lock, flags);
 	}
@@ -2497,7 +2525,7 @@ static int smb1398_div2_cp_slave_probe(struct smb1398_chip *chip)
 				rc);
 		return rc;
 	}
-	dev_dbg(chip->dev, "smb1398 DIV2_CP slave probe successfully\n");
+	dev_err(chip->dev, "smb1398 DIV2_CP slave probe successfully\n");
 
 	return 0;
 }
@@ -2784,8 +2812,24 @@ static int smb1398_remove(struct platform_device *pdev)
 static int smb1398_suspend(struct device *dev)
 {
 	struct smb1398_chip *chip = dev_get_drvdata(dev);
+	union power_supply_propval pval = {0};
+	const char *mode;
+	char boot_mode[8] = {0,};
 
-	chip->in_suspend = true;
+	power_supply_get_property(chip->usb_psy,
+		POWER_SUPPLY_PROP_REAL_TYPE, &pval);
+	if (pval.intval == POWER_SUPPLY_TYPE_USB_FLOAT) {
+		mode = strstr(saved_command_line, "androidboot.mode=");
+		if (mode) {
+			strncpy(boot_mode, mode + strlen("androidboot.mode="), 7);
+			if (!strncmp(boot_mode, "charger", 7)) {
+				chip->in_suspend = false;
+				return -EPERM;
+			}
+		}
+	}
+
+	chip->in_suspend = false;
 	return 0;
 }
 

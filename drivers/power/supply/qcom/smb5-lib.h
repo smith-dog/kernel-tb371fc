@@ -51,6 +51,8 @@ enum print_reason {
 #define PL_QNOVO_VOTER			"PL_QNOVO_VOTER"
 #define QNOVO_VOTER			"QNOVO_VOTER"
 #define BATT_PROFILE_VOTER		"BATT_PROFILE_VOTER"
+#define LENOVO_JEITA_VOTER		"LENOVO_JEITA_VOTER"
+#define LENOVO_JEITA_FV_UV_DEFAULT	4450000
 #define OTG_DELAY_VOTER			"OTG_DELAY_VOTER"
 #define USBIN_I_VOTER			"USBIN_I_VOTER"
 #define WEAK_CHARGER_VOTER		"WEAK_CHARGER_VOTER"
@@ -65,6 +67,7 @@ enum print_reason {
 #define JEITA_ARB_VOTER			"JEITA_ARB_VOTER"
 #define MOISTURE_VOTER			"MOISTURE_VOTER"
 #define HVDCP2_ICL_VOTER		"HVDCP2_ICL_VOTER"
+#define HVDCP2_12V_ICL_VOTER	"HVDCP2_12V_ICL_VOTER"
 #define AICL_THRESHOLD_VOTER		"AICL_THRESHOLD_VOTER"
 #define USBOV_DBC_VOTER			"USBOV_DBC_VOTER"
 #define CHG_TERMINATION_VOTER		"CHG_TERMINATION_VOTER"
@@ -94,14 +97,14 @@ enum print_reason {
 #define SDP_100_MA			100000
 #define SDP_CURRENT_UA			500000
 #define CDP_CURRENT_UA			1500000
-#define DCP_CURRENT_UA			3000000
-#define HVDCP_CURRENT_UA		3000000
+#define DCP_CURRENT_UA			2000000
+#define HVDCP_CURRENT_UA		2000000
 #define TYPEC_DEFAULT_CURRENT_UA	900000
 #define TYPEC_MEDIUM_CURRENT_UA		1500000
 #define TYPEC_HIGH_CURRENT_UA		3000000
-#define DCIN_ICL_MIN_UA			0
-#define DCIN_ICL_MAX_UA			2376000
-#define DCIN_ICL_STEP_UA		79200
+#define DCIN_ICL_MIN_UA			100000
+#define DCIN_ICL_MAX_UA			1500000
+#define DCIN_ICL_STEP_UA		100000
 #define ROLE_REVERSAL_DELAY_MS		500
 #define SDP_FLOAT_UA			500000
 
@@ -413,11 +416,9 @@ struct smb_charger {
 	struct mutex		adc_lock;
 	struct mutex		dpdm_lock;
 	struct mutex		typec_lock;
-	struct mutex		pd_ws_lock;
 
 	/* power supplies */
 	struct power_supply		*batt_psy;
-	struct power_supply		*exfg_psy;
 	struct power_supply		*usb_psy;
 	struct power_supply		*dc_psy;
 	struct power_supply		*bms_psy;
@@ -479,6 +480,9 @@ struct smb_charger {
 	struct delayed_work	battery_maintain_work;
 	struct delayed_work	battery_protect_work;
 #endif
+	struct delayed_work	voter_info_work;
+	struct delayed_work	float_rerun_work;
+	struct delayed_work	dcp_rerun_work;
 	struct delayed_work	ps_change_timeout_work;
 	struct delayed_work	clear_hdc_work;
 	struct delayed_work	icl_change_work;
@@ -492,7 +496,6 @@ struct smb_charger {
 	struct delayed_work	pr_swap_detach_work;
 	struct delayed_work	pr_lock_clear_work;
 	struct delayed_work	role_reversal_check;
-	struct delayed_work	usb_plugin_work;
 #ifdef CONFIG_QPNP_FLOAT_CHG_RECHECK
 	struct delayed_work	float_chg_work;
 #endif /* CONFIG_QPNP_FLOAT_CHG_RECHECK */
@@ -524,17 +527,18 @@ struct smb_charger {
 	bool			typec_legacy;
 	bool			typec_irq_en;
 	bool			typec_role_swap_failed;
-	bool 			pd_ws_actived;
-	struct wakeup_source	*pd_ws;
 	/* cached status */
 	bool			system_suspend_supported;
 	int			boost_threshold_ua;
 	int			system_temp_level;
 	int			thermal_levels;
 	int			*thermal_mitigation;
+	int			pd_thermal_levels;
+	int			*pd_thermal_mitigation;
 	int			dcp_icl_ua;
 	int			fake_capacity;
 	int			fake_batt_status;
+	int			ship_mode;
 	bool			step_chg_enabled;
 #ifdef CONFIG_SPINEL_CHARGER
 	bool			bm_enable;
@@ -615,7 +619,6 @@ struct smb_charger {
 	bool			dpdm_enabled;
 	bool			apsd_ext_timeout;
 	bool			qc3p5_detected;
-	int			recharge_mv;
 
 	/* workaround flag */
 	u32			wa_flags;
@@ -871,9 +874,6 @@ int smblib_set_prop_pr_swap_in_progress(struct smb_charger *chg,
 int smblib_typec_port_type_set(const struct typec_capability *cap,
 					enum typec_port_type type);
 int smblib_get_prop_from_bms(struct smb_charger *chg,
-				enum power_supply_property psp,
-				union power_supply_propval *val);
-int smblib_get_prop_from_exfg(struct smb_charger *chg,
 				enum power_supply_property psp,
 				union power_supply_propval *val);
 int smblib_get_iio_channel(struct smb_charger *chg, const char *propname,
