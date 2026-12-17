@@ -540,12 +540,16 @@ int vote_override(struct votable *votable, const char *override_client,
 		if (!rc) {
 			votable->override_client = override_client;
 			votable->override_result = val;
+			pr_info("%s: effective vote_override is now %d voted by %s\n",
+				votable->name, val, override_client);
 		}
 	} else {
 		rc = votable->callback(votable, votable->data,
 			votable->effective_result,
 			get_client_str(votable, votable->effective_client_id));
 		votable->override_result = -EINVAL;
+		pr_info("%s: vote_override off voted by %s\n",
+			votable->name, override_client);
 	}
 
 out:
@@ -570,6 +574,24 @@ int rerun_election(struct votable *votable)
 			get_client_str(votable, votable->effective_client_id));
 	unlock_votable(votable);
 	return rc;
+}
+
+void get_votable_info(struct votable *votable)
+{
+	int i;
+
+	pr_err("===== votable name:%s, effective_result:(%d,%d) =====\n",
+	       votable->name, votable->effective_client_id,
+	       votable->effective_result);
+	if (votable->num_clients > 0) {
+		for (i = 0; i < votable->num_clients; i++) {
+			if (votable->client_strs[i])
+				pr_err("%s:enable=%d,value=%d\n",
+				       votable->client_strs[i],
+				       votable->votes[i].enabled,
+				       votable->votes[i].value);
+		}
+	}
 }
 
 struct votable *find_votable(const char *name)

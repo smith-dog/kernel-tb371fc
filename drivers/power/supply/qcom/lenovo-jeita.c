@@ -42,7 +42,6 @@ struct range_data {
 struct jeita_fcc_cfg {
 	struct lenovo_jeita_param	param;
 	struct range_data		fcc_cfg[JEITA_STEP];
-	struct range_data		default_fcc_cfg[JEITA_STEP];
 };
 
 struct jeita_fv_cfg {
@@ -60,8 +59,6 @@ struct lenovo_jeita_info {
 	int			jeita_fcc_index;
 	int			jeita_fv_index;
 	int			get_config_retry_count;
-	int			batt_maintaince_fv;
-	int			recharge_voltage;
 	struct jeita_fcc_cfg	*jeita_fcc_config;
 	struct jeita_fv_cfg	*jeita_fv_config;
 	struct wakeup_source	*lenovo_jeita_ws;
@@ -128,7 +125,7 @@ static bool is_input_present(struct lenovo_jeita_info *chip)
 		rc = power_supply_get_property(chip->usb_psy,
 				POWER_SUPPLY_PROP_PRESENT, &pval);
 		if (rc < 0)
-			pr_err("Couldn't read USB Present status, rc=%d\n", rc);
+			pr_err("Couldn't read USB Present status, rc=%d", rc);
 		else
 			input_present |= pval.intval;
 	}
@@ -139,7 +136,7 @@ static bool is_input_present(struct lenovo_jeita_info *chip)
 		rc = power_supply_get_property(chip->dc_psy,
 				POWER_SUPPLY_PROP_PRESENT, &pval);
 		if (rc < 0)
-			pr_err("Couldn't read DC Present status, rc=%d\n", rc);
+			pr_err("Couldn't read DC Present status, rc=%d", rc);
 		else
 			input_present |= pval.intval;
 	}
@@ -151,8 +148,7 @@ static bool is_input_present(struct lenovo_jeita_info *chip)
 }
 
 static int read_range_data_from_node(struct device_node *node,
-		const char *prop_str, struct range_data *ranges,
-		int max_threshold, u32 max_value)
+		const char *prop_str, struct range_data *ranges, u32 max_value)
 {
 	int rc = 0, i, length, per_tuple_length, tuples;
 
@@ -168,15 +164,19 @@ static int read_range_data_from_node(struct device_node *node,
 	}
 
 	length = rc;
-
 	per_tuple_length = sizeof(struct range_data) / sizeof(u32);
+	pr_err("jiang  length=%d", length);
+	pr_err("jiang  per_tuple_length=%d", per_tuple_length);
 
 	if (length % per_tuple_length) {
 		pr_err("%s length (%d) should be multiple of %d",
 				prop_str, length, per_tuple_length);
 		return -EINVAL;
 	}
+
 	tuples = length / per_tuple_length;
+	pr_err("jiang  tuples=%d", tuples);
+
 	if (tuples > JEITA_STEP) {
 		pr_err("too many entries(%d), only %d allowed",
 				tuples, JEITA_STEP);
@@ -209,10 +209,10 @@ static int read_range_data_from_node(struct device_node *node,
 			}
 		}
 
-		if (ranges[i].low_threshold > max_threshold)
-			ranges[i].low_threshold = max_threshold;
-		if (ranges[i].high_threshold > max_threshold)
-			ranges[i].high_threshold = max_threshold;
+		if (ranges[i].low_threshold > BATT_HOT_DECIDEGREE_MAX)
+			ranges[i].low_threshold = BATT_HOT_DECIDEGREE_MAX;
+		if (ranges[i].high_threshold > BATT_HOT_DECIDEGREE_MAX)
+			ranges[i].high_threshold = BATT_HOT_DECIDEGREE_MAX;
 		if (ranges[i].value > max_value)
 			ranges[i].value = max_value;
 	}
@@ -229,14 +229,6 @@ static int get_jeita_setting_from_profile(struct lenovo_jeita_info *chip)
 	u32 max_fv_uv, max_fcc_ma;
 	int rc, hysteresis[2] = {0};
 
-	/* stock reads sw-jeita/step charging settings straight from the
-	 * qcom,qpnp-smb5 device node (live.dts:4880-4886); there is no
-	 * battery-data best-profile lookup in stock. */
-	if (!profile_node) {
-		(void)0;
-		return -ENODEV;
-	}
-
 	rc = of_property_read_u32(profile_node, "qcom,max-voltage-uv",
 					&max_fv_uv);
 	if (rc < 0) {
@@ -251,7 +243,7 @@ static int get_jeita_setting_from_profile(struct lenovo_jeita_info *chip)
 		return rc;
 	}
 
-	pr_debug("max-voltage_uv=%d, fastchg-current-ma=%d\n",
+	pr_err("max-voltage_uv=%d, fastchg-current-ma=%d",
 			max_fv_uv, max_fcc_ma);
 
 	chip->taper_fcc = of_property_read_bool(profile_node, "qcom,taper-fcc");
@@ -259,31 +251,27 @@ static int get_jeita_setting_from_profile(struct lenovo_jeita_info *chip)
 	chip->sw_jeita_cfg_valid = true;
 	rc = read_range_data_from_node(profile_node,
 			"qcom,jeita-fcc-ranges",
-			chip->jeita_fcc_config->default_fcc_cfg,
-			BATT_HOT_DECIDEGREE_MAX, max_fcc_ma * 1000);
+			chip->jeita_fcc_config->fcc_cfg,
+			max_fcc_ma * 1000);
 	if (rc < 0) {
-		pr_debug("Read qcom,jeita-fcc-ranges failed from battery profile, rc=%d\n",
+		pr_err("Read qcom,jeita-fcc-ranges failed from battery profile, rc=%d",
 					rc);
 		chip->sw_jeita_cfg_valid = false;
 	}
-
-	memcpy(chip->jeita_fcc_config->fcc_cfg,
-			chip->jeita_fcc_config->default_fcc_cfg,
-			sizeof(struct range_data) * JEITA_STEP);
 
 	rc = of_property_read_u32_array(profile_node,
 			"qcom,step-jeita-hysteresis", hysteresis, 2);
 	if (!rc) {
 		chip->jeita_fcc_config->param.rise_hys = hysteresis[0];
 		chip->jeita_fcc_config->param.fall_hys = hysteresis[1];
-		pr_debug("jeita-fcc-hys: rise_hys=%u, fall_hys=%u\n",
+		pr_err("jeita-fcc-hys: rise_hys=%u, fall_hys=%u",
 			hysteresis[0], hysteresis[1]);
 	}
 
 	rc = read_range_data_from_node(profile_node,
 			"qcom,jeita-fv-ranges",
 			chip->jeita_fv_config->fv_cfg,
-			BATT_HOT_DECIDEGREE_MAX, max_fv_uv);
+			max_fv_uv);
 	if (rc < 0) {
 		pr_err("Read qcom,jeita-fv-ranges failed from battery profile, rc=%d",
 					rc);
@@ -329,34 +317,23 @@ static void get_config_work(struct work_struct *work)
 	return;
 
 reschedule:
-	schedule_delayed_work(&chip->get_config_work,
-			msecs_to_jiffies(GET_CONFIG_DELAY_MS));
-
+	queue_delayed_work_on(8, system_wq, &chip->get_config_work, 500);
 }
 
 static int get_val(struct range_data *range, int rise_hys, int fall_hys,
 		int current_index, int threshold, int *new_index, int *val)
 {
-	int i, last_nonempty = -EINVAL;
+	int i;
 
-	/* W1p-2 (C104, stock 0x8bd2dc8..0x8bd30e8): full stock semantics.
-	 * Entry only sets *new_index; *val is left to the caller's initial
-	 * value and written on hit. */
 	*new_index = -EINVAL;
 
-	/* stock 0x8bd2dd0..0x8bd2dd8: threshold below the lowest range */
 	if (threshold < range[0].low_threshold)
 		return -ENODATA;
 
-	/* stock: first empty segment terminates the lookup; later empty
-	 * segments are skipped while the continuous table is scanned. */
-	if (!(range[0].low_threshold | range[0].high_threshold))
-		return -ENODATA;
-
 	for (i = 0; i < JEITA_STEP; i++) {
-		if (!(range[i].low_threshold | range[i].high_threshold))
-			continue;
-		last_nonempty = i;
+		if (!range[i].high_threshold && !range[i].low_threshold)
+			break;
+
 		if (is_between(range[i].low_threshold,
 				range[i].high_threshold, threshold)) {
 			*new_index = i;
@@ -364,23 +341,18 @@ static int get_val(struct range_data *range, int rise_hys, int fall_hys,
 			break;
 		}
 	}
+
 	if (*new_index == -EINVAL) {
-		/* stock clamps a threshold above the last non-empty segment. */
-		if (last_nonempty >= 0 &&
-		    threshold > range[last_nonempty].high_threshold) {
-			*new_index = last_nonempty;
-			*val = range[last_nonempty].value;
-		} else {
+		if (i == 0)
 			return -ENODATA;
-		}
+
+		*new_index = i - 1;
+		*val = range[*new_index].value;
 	}
 
-	/* stock 0x8bd2ea0..0x8bd2ea8: no current index yet -> keep lookup */
 	if (current_index == -EINVAL)
 		return 0;
 
-	/* stock hysteresis 0x8bd2eb0..0x8bd2f14: only adjacent transitions
-	 * are subject to hysteresis; a larger jump keeps the new index/value. */
 	if (*new_index == current_index + 1) {
 		if (threshold <
 			(range[*new_index].low_threshold + rise_hys)) {
@@ -397,106 +369,344 @@ static int get_val(struct range_data *range, int rise_hys, int fall_hys,
 	return 0;
 }
 
-static int get_batt_maintaince_fv(struct lenovo_jeita_info *chip){
-	int rc = 0;
-	struct power_supply *exfg_psy;
-	union power_supply_propval exfgpval = {0, };
-	int batt_maintaince_fv = 0;
-	int recharge_voltage = 0;
-
-	exfg_psy = power_supply_get_by_name("bq27541-0");
-	if (exfg_psy)
-		rc = power_supply_get_property(exfg_psy,
-				POWER_SUPPLY_PROP_GAUGE_VOLTAGE, &exfgpval);
-	if (rc < 0) {
-		pr_err("Couldn't configure POWER_SUPPLY_PROP_GAUGE_VOLTAGE rc=%d\n",
-			rc);
-	} else {
-		switch (exfgpval.intval) {
-			case EXFG_STEP3_VOLTAGE_MV:
-				batt_maintaince_fv = EXFG_STEP3_FLOAT_VOLTAGE_MV;
-				recharge_voltage = EXFG_STEP3_RECHARGE_VOLTAGE_MV;
-				break;
-			case EXFG_STEP2_VOLTAGE_MV:
-				batt_maintaince_fv  = EXFG_STEP2_FLOAT_VOLTAGE_MV;
-				recharge_voltage = EXFG_STEP2_RECHARGE_VOLTAGE_MV;
-				break;
-			case EXFG_STEP1_VOLTAGE_MV:
-				batt_maintaince_fv  = EXFG_STEP1_FLOAT_VOLTAGE_MV;
-				recharge_voltage = EXFG_STEP1_RECHARGE_VOLTAGE_MV;
-				break;
-			case EXFG_STEP0_VOLTAGE_MV:
-				batt_maintaince_fv  = EXFG_STEP0_FLOAT_VOLTAGE_MV;
-				recharge_voltage = EXFG_STEP0_RECHARGE_VOLTAGE_MV;
-				break;
-			default:
-				break;
-		}
-		pr_err("current gauge voltage = %d fv= %d recharge_voltage = %d\n",exfgpval.intval,batt_maintaince_fv, recharge_voltage);
-
-		if(batt_maintaince_fv != chip->batt_maintaince_fv){
-			chip->batt_maintaince_fv = batt_maintaince_fv;
-			chip->recharge_voltage= recharge_voltage;
-
-			rc = 0;
-		}
-	}
-	return rc;
-}
-/* W1m/W1n: full rebuild of stock status_change_work
- * (0x8bd1c48..0x8bd2978, 0xd30 bytes). handle_jeita and fcc_work are
- * stock-absent (no fcc_work kallsyms symbol; FCC adjustment runs inline
- * via POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT with a mA conversion). */
-/* W1m/W1n v2: full stock-parity rebuild of status_change_work.
- * stock: 0x8bd1c48..0x8bd2978 (0xd30 bytes, 88 calls, 15 sections).
- * Section anchors cited per block (Image-b addresses). */
-static void status_change_work(struct work_struct *work)
+static void hq_chg_type_config_fcc(struct lenovo_jeita_info *chip,
+		int temp, int *fcc_ua)
 {
-	struct lenovo_jeita_info *chip = container_of(work,
-			struct lenovo_jeita_info, status_change_work.work);
 	union power_supply_propval pval = {0, };
-	int rc, temp, fcc_ua = 0, fv_uv = 0, iterm_delta = 0;
-	int ibat = 0, vbat = 0, batt_status = 0, usb_209 = 0;
-	int fv_result = 0, pd_val = 0, type_val = 0;
-	int online = 0, pd2 = 0, pd3 = 0, type3 = 0;
+	union power_supply_propval type = {0, };
+	int rc;
 
-	/* sec1 0x1c70..0x1ca4: batt/bms lazy get */
-	if (!chip->batt_psy)
-		chip->batt_psy = power_supply_get_by_name("battery");
-	if (!chip->batt_psy)
-		goto relax_exit;
-	if (!chip->bms_psy)
-		chip->bms_psy = power_supply_get_by_name("bms");
-	if (!chip->bms_psy)
-		goto relax_exit;
-
-	/* sec2 0x1ca8..0x1cb4 / 0x1d7c: config_is_read gate */
-	if (!chip->config_is_read) {
-		if (chip->fv_votable)
-			vote(chip->fv_votable, JEITA_VOTER, false, 0);
-		if (chip->usb_icl_votable)
-			vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
-		if (chip->dc_suspend_votable)
-			vote(chip->dc_suspend_votable, JEITA_VOTER, false, 0);
-		if (chip->chg_disable_votable)
-			vote(chip->chg_disable_votable, JEITA_VOTER, false, 0);
-		goto tail_usb_dc;
+	if (!chip->usb_psy) {
+		chip->usb_psy = power_supply_get_by_name("usb");
+		if (!chip->usb_psy) {
+			pr_err("usb psy not found\n");
+			return;
+		}
 	}
 
-	/* sec3 0x1cb8..0x1ce4: temp + hq_config_chg_max_fcc */
-	ktime_get();
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
+	if (rc < 0)
+		pr_err("Couldn't read pd status from usb psy rc=%d", rc);
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_REAL_TYPE, &type);
+	if (rc < 0)
+		pr_err("Couldn't read usb type from usb psy rc=%d", rc);
+
+	if (temp >= 150 && temp <= 449) {
+		if (pval.intval == POWER_SUPPLY_PD_PPS_ACTIVE)
+			*fcc_ua = 6000000;
+		else if (type.intval == POWER_SUPPLY_TYPE_USB_HVDCP_3)
+			*fcc_ua = 4500000;
+	}
+}
+
+static int hq_config_term_current(struct lenovo_jeita_info *chip, int temp)
+{
+	union power_supply_propval pd = {0, };
+	union power_supply_propval type = {0, };
+	union power_supply_propval pval = {0, };
+	int rc, iterm_delta = 0;
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
+	if (rc < 0)
+		pr_err("Couldn't read pd status from usb psy rc=%d", rc);
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_REAL_TYPE, &type);
+	if (rc < 0)
+		pr_err("Couldn't read usb type from usb psy rc=%d", rc);
+
+	if ((pd.intval == POWER_SUPPLY_PD_PPS_ACTIVE ||
+	     type.intval == POWER_SUPPLY_TYPE_USB_HVDCP_3) && temp > 149) {
+		if (temp >= 150 && temp <= 449)
+			iterm_delta = -1600;
+		else if (temp >= 450 && temp <= 499)
+			iterm_delta = -100;
+	} else {
+		iterm_delta = -500;
+	}
+
+	pval.intval = iterm_delta;
+	rc = power_supply_set_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, &pval);
+	if (rc < 0)
+		pr_err("Couldn't set term current property rc=%d", rc);
+
+	return iterm_delta;
+}
+
+static void hq_sw_term_control(struct lenovo_jeita_info *chip,
+		int iterm_delta)
+{
+	union power_supply_propval pval = {0, };
+	union power_supply_propval pd = {0, };
+	int rc, ibat, vbat, batt_status, online, pd2;
+	int fv_result;
+	int usb_209 = 0;
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_ONLINE, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't set term current property rc=%d", rc);
+		return;
+	}
+	online = pval.intval;
+
+	power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
+	pd2 = pd.intval;
+	if (online == 0 && pd2 == 0)
+		return;
+
+	if (!chip->fv_votable) {
+		chip->fv_votable = find_votable("FV");
+		if (!chip->fv_votable) {
+			pr_err("cannt find fv_votable vote\n");
+			return;
+		}
+	}
+	fv_result = get_effective_result(chip->fv_votable);
+
+	if (!chip->cp_disable_votable) {
+		chip->cp_disable_votable = find_votable("CP_DISABLE");
+		if (!chip->cp_disable_votable) {
+			pr_err("cannt find cp_disabled_votable vote\n");
+			return;
+		}
+	}
+	(void)get_effective_result(chip->cp_disable_votable);
+
+	rc = power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_CURRENT_NOW, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't get ibat\n");
+		return;
+	}
+	ibat = pval.intval;
+
+	rc = power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't get vbat\n");
+		return;
+	}
+	vbat = pval.intval;
+
+	rc = power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_STATUS, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't get battery status\n");
+		return;
+	}
+	batt_status = pval.intval;
+
+	power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
+	if (pval.intval < 0) {
+		pr_err("Couldn't read sw term %d", pval.intval);
+		return;
+	}
+	usb_209 = pval.intval;
+	chip->usb209_flag = (usb_209 != 0);
+
+	if (iterm_delta != -1600 || batt_status != 1) {
+		if (usb_209)
+			return;
+		pval.intval = 1;
+		rc = power_supply_set_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
+		if (rc < 0)
+			pr_err("Couldn't enable sw term rc=%d", rc);
+		else
+			pr_err("iterm != 1600mA, enable sw term.");
+		return;
+	}
+
+	if (ibat > 0x1ab3f0 || vbat <= fv_result - 50000) {
+		if (!usb_209)
+			return;
+		pval.intval = 0;
+		rc = power_supply_set_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
+		if (rc < 0)
+			pr_err("Couldn't disable sw term rc=%d", rc);
+		else
+			pr_err("iterm = 1600mA, vbat = %d, ibat = %d, disable sw term.",
+				vbat, ibat);
+		return;
+	}
+
+	if (!usb_209) {
+		pval.intval = 1;
+		rc = power_supply_set_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
+		if (rc < 0)
+			pr_err("Couldn't enable sw term rc=%d", rc);
+		else
+			pr_err("iterm = 1600mA, vbat = %d, ibat = %d, enable sw term.",
+				vbat, ibat);
+	}
+}
+
+static void hq_config_term_voltage(struct lenovo_jeita_info *chip,
+		int temp, int *fv_uv)
+{
+	union power_supply_propval pd = {0, };
+	union power_supply_propval type = {0, };
+	int rc;
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
+	if (rc < 0)
+		pr_err("Couldn't read pd status from usb psy rc=%d", rc);
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_REAL_TYPE, &type);
+	if (rc < 0) {
+		pr_err("Couldn't read usb type from usb psy rc=%d", rc);
+	} else {
+		if (pd.intval != POWER_SUPPLY_PD_PPS_ACTIVE &&
+		    type.intval != POWER_SUPPLY_TYPE_USB_HVDCP_3) {
+			*fv_uv = 4450000;
+		} else if (temp <= 149) {
+			*fv_uv = 4450000;
+		} else {
+			*fv_uv = 4490000;
+		}
+	}
+
+	if (temp >= 450)
+		*fv_uv = 4200000;
+}
+
+static void hq_config_auto_recharge_vbat(struct lenovo_jeita_info *chip,
+		int fv_uv)
+{
+	union power_supply_propval pval = {0, };
+	int rc;
+
+	pval.intval = (fv_uv / 1000) - 100;
+	rc = power_supply_set_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_RECHARGE_SOC, &pval);
+	if (rc < 0)
+		pr_err("Couldn't set term current property rc=%d", rc);
+}
+
+static void hq_hot_iterm_and_recharge_func(struct lenovo_jeita_info *chip,
+		int temp)
+{
+	union power_supply_propval pval = {0, };
+	union power_supply_propval pd = {0, };
+	int rc, ibat, vbat, online, pd2;
+
+	if (!chip->chg_disable_votable) {
+		chip->chg_disable_votable = find_votable("CHG_DISABLE");
+		if (!chip->chg_disable_votable) {
+			pr_err("cannt find chg_disable_votable vote\n");
+			return;
+		}
+	}
+
+	rc = power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_CURRENT_NOW, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't get ibat\n");
+		return;
+	}
+	ibat = pval.intval;
+
+	rc = power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't get vbat\n");
+		return;
+	}
+	vbat = pval.intval;
+
+	rc = power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_ONLINE, &pval);
+	if (rc < 0) {
+		pr_err("Couldn't set term current property rc=%d", rc);
+		return;
+	}
+	online = pval.intval;
+
+	power_supply_get_property(chip->usb_psy,
+			POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
+	pd2 = pd.intval;
+	if (online == 0 && pd2 == 0) {
+		chip->iterm_retry_count = 0;
+		chip->hot_vbat_flag = 0;
+		chip->recharge_retry_count = 0;
+		vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", false, 0);
+	}
+
+	pr_err("temp = %d, ibat = %d, vbat = %d, iterm_retry = %d, rechg_retry = %d, hot_chg_done_flag = %d\n",
+		temp, ibat, vbat, chip->iterm_retry_count,
+		chip->recharge_retry_count, chip->hot_vbat_flag);
+
+	if (temp >= 450 && temp <= 499) {
+		if (ibat > 0 && ibat <= 0x8164f && vbat > 0x3fef2f &&
+		    chip->hot_vbat_flag == 0) {
+			if (chip->iterm_retry_count < 20) {
+				chip->iterm_retry_count++;
+				pr_err("chip->iterm_retry_count = %d\n",
+					chip->iterm_retry_count);
+			} else {
+				vote(chip->chg_disable_votable,
+					"SOFT_HOT_CHG_VOTER", true, 0);
+				pval.intval = 1;
+				power_supply_set_property(chip->usb_psy,
+					POWER_SUPPLY_PROP_FORCE_5V, &pval);
+				chip->iterm_retry_count = 0;
+				chip->hot_vbat_flag = 1;
+				pr_err("hot environment ibat < 500mA, disable chg!");
+			}
+		}
+		if (vbat < 0x4015dd && chip->hot_vbat_flag != 0) {
+			if (chip->recharge_retry_count < 10) {
+				chip->recharge_retry_count++;
+				pr_err("chip->recharge_retry_count = %d\n",
+					chip->recharge_retry_count);
+			} else {
+				vote(chip->chg_disable_votable,
+					"SOFT_HOT_CHG_VOTER", false, 0);
+				chip->hot_vbat_flag = 0;
+				chip->recharge_retry_count = 0;
+				pr_err("hot environment vbat < recharge_volt, enable chg!");
+			}
+		}
+	} else if (temp >= 10 && temp <= 449) {
+		chip->iterm_retry_count = 0;
+		chip->hot_vbat_flag = 0;
+		chip->recharge_retry_count = 0;
+		vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", false, 0);
+	}
+}
+
+static int handle_jeita(struct lenovo_jeita_info *chip)
+{
+	union power_supply_propval pval = {0, };
+	union power_supply_propval stat = {0, };
+	int rc, temp, fcc_ua = 0, fv_uv = 0, iterm_delta;
+	int fv_result = 0, batt_status = 0;
+
 	rc = power_supply_get_property(chip->batt_psy,
 			chip->jeita_fcc_config->param.psy_prop, &pval);
 	if (rc < 0) {
-		pr_err("Couldn't read sw term %d", rc);
-		goto relax_exit;
+		pr_err("Couldn't read %s property rc=%d",
+			chip->jeita_fcc_config->param.prop_name, rc);
+		return rc;
 	}
 	temp = pval.intval;
+
 	rc = hq_config_chg_max_fcc(chip->batt_psy, 8000000);
 	if (rc < 0)
 		pr_err("Couldn't config max fcc rc=%d", rc);
 
-	/* sec4 0x1ce8..0x1d0c: get_val -> jeita_fcc_index */
 	rc = get_val(chip->jeita_fcc_config->fcc_cfg,
 			chip->jeita_fcc_config->param.rise_hys,
 			chip->jeita_fcc_config->param.fall_hys,
@@ -505,223 +715,62 @@ static void status_change_work(struct work_struct *work)
 	if (rc < 0)
 		fcc_ua = 0;
 
-	/* sec5 0x1d10..0x1d54: usb_psy lazy + pd/type */
-	if (!chip->usb_psy) {
-		chip->usb_psy = power_supply_get_by_name("usb");
-		if (!chip->usb_psy) {
-			pr_err("usb psy not found\n");
-			goto after_usb;
-		}
-	}
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read pd status from usb psy rc=%d", rc);
-	else
-		pd_val = pval.intval;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_REAL_TYPE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read usb type from usb psy rc=%d", rc);
-	else
-		type_val = pval.intval;
+	hq_chg_type_config_fcc(chip, temp, &fcc_ua);
 
-	/* sec6 0x1d58..0x1e0c: fcc_index 150..449 magic */
-	if (chip->jeita_fcc_index >= 150 && chip->jeita_fcc_index <= 449) {
-		if (type_val == 2)
-			fcc_ua = 6000000;
-		else if (pd_val == 13)
-			fcc_ua = 4500000;
-	}
-after_usb:
-
-	/* sec7 0x1e10..0x1e6c: thermal level prop204 */
-	if (temp >= 500) {
-		if (!chip->thermal_cutback) {
-			chip->thermal_cutback = 1;
-			pval.intval = 1;
-			power_supply_set_property(chip->batt_psy,
-				POWER_SUPPLY_PROP_CHARGE_DISABLE, &pval);
-		}
-	} else if (temp >= 10 && temp <= 479) {
-		if (chip->thermal_cutback) {
-			chip->thermal_cutback = 0;
+	pval.intval = 0;
+	if (temp >= 1 && temp <= 499) {
+		if (temp >= 10 && temp <= 479 && chip->thermal_cutback) {
+			chip->thermal_cutback = false;
 			pval.intval = 0;
 			power_supply_set_property(chip->batt_psy,
 				POWER_SUPPLY_PROP_CHARGE_DISABLE, &pval);
 		}
-	}
-
-	/* sec8 0x1e70..0x1f10: usb type gate -> CHARGE_TERM_CURRENT */
-	if (chip->usb_psy) {
-		rc = power_supply_get_property(chip->usb_psy,
-				POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
-		if (rc >= 0) {
-			pd3 = pval.intval;
-			rc = power_supply_get_property(chip->usb_psy,
-					POWER_SUPPLY_PROP_REAL_TYPE, &pval);
-			if (rc >= 0)
-				type3 = pval.intval;
-		}
-		if (type3 == 2 || pd3 == 13) {
-			if (temp <= 149)
-				iterm_delta = -500;
-			else if (temp >= 150 && temp <= 449)
-				iterm_delta = -1600;
-			else if (temp >= 450 && temp <= 499)
-				iterm_delta = -100;
-		} else {
-			iterm_delta = -500;
-		}
-	}
-	pval.intval = iterm_delta;
-	rc = power_supply_set_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, &pval);
-	if (rc < 0)
-		pr_err("Couldn't set term current property rc=%d", rc);
-
-	/* sec9 0x1f14..0x1f4c: usb ONLINE/PD gate */
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_ONLINE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read sw term %d", rc);
-	else
-		online = pval.intval;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read sw term %d", rc);
-	else
-		pd2 = pval.intval;
-	if (online == 0 && pd2 == 0)
-		goto sec12_fcc;
-
-	/* sec10 0x1f50..0x1f9c: FV + CP_DISABLE votables */
-	if (!chip->fv_votable) {
-		chip->fv_votable = find_votable("FV");
-		if (!chip->fv_votable) {
-			pr_err("cannt find fv_votable vote\n");
-			goto sec12_fcc;
-		}
-	}
-	fv_result = get_effective_result(chip->fv_votable);
-	if (!chip->cp_disable_votable) {
-		chip->cp_disable_votable = find_votable("CP_DISABLE");
-		if (!chip->cp_disable_votable) {
-			pr_err("cannt find cp_disabled_votable vote\n");
-			goto sec12_fcc;
-		}
-	}
-	(void)get_effective_result(chip->cp_disable_votable);
-
-	/* sec11 0x1f9c..0x20bc: ibat/vbat/status/usb209 + iterm1600 chain */
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_CURRENT_NOW, &pval);
-	if (rc < 0)
-		pr_err("Couldn't get ibat\n");
-	else
-		ibat = pval.intval;
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
-	if (rc < 0)
-		pr_err("Couldn't get vbat\n");
-	else
-		vbat = pval.intval;
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_STATUS, &pval);
-	if (rc < 0) {
-		pr_err("Couldn't get battery status\n");
-		goto sec12_fcc;
-	}
-	batt_status = pval.intval;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read sw term %d", rc);
-	else
-		usb_209 = pval.intval;
-	chip->usb209_flag = (usb_209 != 0);
-
-	if (iterm_delta == -1600 && batt_status == 1 &&
-	    ibat <= 0x1ab3f0 && vbat > (fv_result - 50000)) {
-		if (usb_209)
-			goto sec12_fcc;
+	} else if (!chip->thermal_cutback) {
+		chip->thermal_cutback = true;
+		fcc_ua = 0;
 		pval.intval = 1;
-		rc = power_supply_set_property(chip->usb_psy,
-				POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
-		if (rc < 0) {
-			pr_err("Couldn't set term current property rc=%d", rc);
-			goto sec12_fcc;
-		}
-		pr_err("iterm = 1600mA, vbat = %d, ibat = %d, enable sw term.", vbat, ibat);
-		goto sec12_fcc;
+		power_supply_set_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_CHARGE_DISABLE, &pval);
 	}
 
-	if (iterm_delta == -1600 && batt_status == 1) {
-		if (usb_209 == 0)
-			goto sec12_fcc;
-		pval.intval = 0;
-		rc = power_supply_set_property(chip->usb_psy,
-				POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
-		if (rc < 0) {
-			pr_err("Couldn't set term current property rc=%d", rc);
-			goto sec12_fcc;
-		}
-		pr_err("iterm = 1600mA, vbat = %d, ibat = %d, disable sw term.", vbat, ibat);
-		goto sec12_fcc;
-	}
+	iterm_delta = hq_config_term_current(chip, temp);
+	hq_sw_term_control(chip, iterm_delta);
 
-	if (usb_209)
-		goto sec12_fcc;
-	pval.intval = 1;
-	rc = power_supply_set_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_ENABLE_SW_TERM, &pval);
-	if (rc < 0)
-		pr_err("Couldn't set term current property rc=%d", rc);
-
-sec12_fcc:
-	/* sec12a 0x222c/0x2234: fcc_votable lazy; fail -> 0x2898 */
 	if (!chip->fcc_votable) {
 		chip->fcc_votable = find_votable("FCC");
 		if (!chip->fcc_votable)
-			goto err_exit;
+			return -EINVAL;
 	}
 
-	/* sec12b 0x2378: vote(fcc, JEITA_VOTER, fcc_ua!=0, fcc_ua) */
 	vote(chip->fcc_votable, JEITA_VOTER, fcc_ua != 0, fcc_ua);
 
-	/* sec12c 0x2390..0x23f8: is_lcd_on -> thermal prop33 */
 	if (is_lcd_on()) {
 		rc = power_supply_get_property(chip->batt_psy,
-				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &pval);
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &stat);
 		if (rc < 0) {
 			pr_err("Couldn't get thermal level\n");
-			goto sec13_fv;
+		} else {
+			rc = power_supply_set_property(chip->batt_psy,
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &stat);
+			if (rc < 0)
+				pr_err("Couldn't set thermal level\n");
 		}
-		rc = power_supply_set_property(chip->batt_psy,
-				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &pval);
-		if (rc < 0)
-			pr_err("Couldn't set thermal level\n");
 	} else {
 		vote(chip->fcc_votable, "THERMAL_DAEMON_VOTER", false, 0);
 	}
 
-	/* sec12d 0x23fc..0x2488: batt status + get_effective_result(fcc) +
-	 * CP_DISABLE client-vote(ILIM_VOTER) -> vote off */
 	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_STATUS, &pval);
+			POWER_SUPPLY_PROP_STATUS, &stat);
 	if (rc < 0)
 		pr_err("Couldn't get battery status\n");
-	batt_status = pval.intval;
+	batt_status = stat.intval;
 	fv_result = get_effective_result(chip->fcc_votable);
-	if (fv_result >= 0x2dc6c1 && batt_status == 1 &&
+	if (fv_result > 3000000 && batt_status == 1 &&
 	    get_client_vote(chip->cp_disable_votable, "ILIM_VOTER") == 1) {
 		vote(chip->cp_disable_votable, "ILIM_VOTER", false, 0);
 		pr_err("cp is disable,try open cp\n");
 	}
 
-sec13_fv:
-	/* sec13 0x248c..0x25cc: FV get_val + magic + set RECHARGE_SOC(154) */
 	rc = get_val(chip->jeita_fv_config->fv_cfg,
 			chip->jeita_fv_config->param.rise_hys,
 			chip->jeita_fv_config->param.fall_hys,
@@ -729,193 +778,81 @@ sec13_fv:
 			&chip->jeita_fv_index, &fv_uv);
 	if (rc < 0)
 		fv_uv = 0;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read pd status from usb psy rc=%d", rc);
-	else
-		pd_val = pval.intval;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_REAL_TYPE, &pval);
-	if (rc < 0)
-		pr_err("Couldn't read usb type from usb psy rc=%d", rc);
-	else
-		type_val = pval.intval;
-	if (type_val == 2 || pd_val == 13) {
-		if (temp <= 149)
-			fv_uv = 4450000;
-		else if (temp <= 449)
-			fv_uv = 4490000;
-		else
-			fv_uv = 4200000;
-	} else {
-		if (temp <= 449)
-			fv_uv = 4450000;
-		else
-			fv_uv = 4200000;
-	}
-	pval.intval = (fv_uv / 1000) - 100;
-	rc = power_supply_set_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_RECHARGE_SOC, &pval);
-	if (rc < 0)
-		pr_err("Couldn't set term current property rc=%d", rc);
 
-	/* sec13b 0x25cc..0x2634: chg_disable lazy + batt 17/12 */
-	if (!chip->chg_disable_votable) {
-		chip->chg_disable_votable = find_votable("CHG_DISABLE");
-		if (!chip->chg_disable_votable) {
-			pr_err("Couldn't read sw term %d", rc);
-			goto sec13_tail;
-		}
-	}
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_CURRENT_NOW, &pval);
-	if (rc < 0) {
-		pr_err("Couldn't get ibat\n");
-		goto sec13_tail;
-	}
-	ibat = pval.intval;
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
-	if (rc < 0) {
-		pr_err("Couldn't get vbat\n");
-		goto sec13_tail;
-	}
-	vbat = pval.intval;
-	goto sec14_softhot;
+	hq_config_term_voltage(chip, temp, &fv_uv);
+	hq_config_auto_recharge_vbat(chip, fv_uv);
+	hq_hot_iterm_and_recharge_func(chip, temp);
 
-sec13_tail:
-	/* 0x2648..0x2708: FV/USB_ICL/DC_SUSPEND lazy + batt VMAX + FV vote */
 	chip->fv_votable = find_votable("FV");
-	if (!chip->fv_votable)
-		goto err_exit;
-	chip->usb_icl_votable = find_votable("USB_ICL");
-	if (!chip->usb_icl_votable)
-		goto tail_usb_dc;
-	chip->dc_suspend_votable = find_votable("DC_SUSPEND");
-	if (!chip->dc_suspend_votable)
-		goto tail_usb_dc;
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
-	if (rc)
-		goto sec15_fv_vote;
-	if (pval.intval == fv_uv)
-		goto sec15_fv_vote;
-	if (fv_uv < 1)
-		goto sec15_fv_vote;
-	rc = power_supply_get_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
-	if (rc)
-		goto sec15_fv_vote;
-	if (pval.intval > fv_uv) {
-		vote(chip->usb_icl_votable, JEITA_VOTER, true, 0);
-		vote(chip->dc_suspend_votable, JEITA_VOTER, true, 1);
-	} else {
-		vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
-		vote(chip->dc_suspend_votable, JEITA_VOTER, false, 0);
-	}
-	goto sec15_fv_vote;
-
-sec14_softhot:
-	/* sec14 0x2710..0x2970: SOFT_HOT chain */
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_ONLINE, &pval);
-	if (rc < 0) {
-		pr_err("Couldn't read sw term %d", rc);
-		goto sec13_tail;
-	}
-	pd_val = pval.intval;
-	rc = power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PD_ACTIVE, &pval);
-	if (rc < 0)
-		goto sec14_print;
-	pd2 = pval.intval;
-	if (pd_val != 0 || pd2 != 0)
-		goto sec14_print;
-	vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", false, 0);
-	chip->iterm_retry_count = 0;
-	chip->hot_vbat_flag = 0;
-	chip->recharge_retry_count = 0;
-
-sec14_print:
-	(void)0;
-	if (temp < 450 || temp > 499)
-		goto sec14_warm;
-	if (ibat > 0x8164f || vbat < 0x3fef30)
-		goto sec14_hot_check;
-	if (chip->hot_vbat_flag == 0)
-		goto sec14_ibat_low;
-
-sec14_hot_check:
-	if (vbat >= 0x4015fd)
-		goto sec13_tail;
-	if (chip->hot_vbat_flag == 0)
-		goto sec13_tail;
-	if (chip->recharge_retry_count < 10) {
-		chip->recharge_retry_count++;
-		pr_err("chip->recharge_retry_count = %d\n",
-			chip->recharge_retry_count);
-		goto sec14_hot_check;
-	}
-	vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", false, 0);
-	chip->hot_vbat_flag = 0;
-	chip->recharge_retry_count = 0;
-	pr_err("hot environment vbat < recharge_volt, enable chg!");
-	goto sec13_tail;
-
-sec14_warm:
-	if (temp < 10 || temp > 449)
-		goto sec13_tail;
-	vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", false, 0);
-	chip->iterm_retry_count = 0;
-	chip->hot_vbat_flag = 0;
-	chip->recharge_retry_count = 0;
-	goto sec13_tail;
-
-sec14_ibat_low:
-	if (chip->iterm_retry_count < 20) {
-		chip->iterm_retry_count++;
-		pr_err("chip->iterm_retry_count = %d\n",
-			chip->iterm_retry_count);
-		goto sec14_hot_check;
-	}
-	vote(chip->chg_disable_votable, "SOFT_HOT_CHG_VOTER", true, 0);
-	pval.intval = 1;
-	power_supply_set_property(chip->batt_psy,
-			POWER_SUPPLY_PROP_FORCE_5V, &pval);
-	chip->iterm_retry_count = 0;
-	chip->hot_vbat_flag = 1;
-	(void)0;
-	goto sec14_hot_check;
-
+	if (chip->fv_votable) {
+		if (!chip->usb_icl_votable)
+			chip->usb_icl_votable = find_votable("USB_ICL");
+		if (chip->usb_icl_votable) {
+			if (!chip->dc_suspend_votable)
+				chip->dc_suspend_votable = find_votable("DC_SUSPEND");
+			rc = power_supply_get_property(chip->batt_psy,
+					POWER_SUPPLY_PROP_VOLTAGE_MAX, &pval);
+			if (rc == 0 && pval.intval != fv_uv) {
+				if (fv_uv > 0) {
+					rc = power_supply_get_property(chip->batt_psy,
+							POWER_SUPPLY_PROP_VOLTAGE_NOW,
+							&pval);
+					if (rc == 0 && fv_uv < pval.intval) {
+						vote(chip->usb_icl_votable,
+							JEITA_VOTER, true, 0);
+						vote(chip->dc_suspend_votable,
+							JEITA_VOTER, true, 1);
+						goto sec15_fv_vote;
+					}
+					if (pval.intval < fv_uv) {
+						vote(chip->usb_icl_votable,
+							JEITA_VOTER, false, 0);
+						vote(chip->dc_suspend_votable,
+							JEITA_VOTER, false, 0);
+					}
+				}
+			} else {
+				vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+				vote(chip->dc_suspend_votable, JEITA_VOTER, false, 0);
+			}
+		}
 sec15_fv_vote:
-	/* sec15 0x286c..0x2894: vote(fv) + ktime */
-	vote(chip->fv_votable, JEITA_VOTER, fv_uv != 0, fv_uv);
+		vote(chip->fv_votable, JEITA_VOTER, fv_uv != 0, fv_uv);
+	}
 	chip->jeita_last_update_time = ktime_get();
 
-tail_usb_dc:
-	/* tail 0x2250..0x22d8: usb/dc PRESENT -> clear usb_icl vote -> relax */
-	if (!chip->usb_psy)
-		chip->usb_psy = power_supply_get_by_name("usb");
-	online = 0;
-	if (chip->usb_psy &&
-	    power_supply_get_property(chip->usb_psy,
-			POWER_SUPPLY_PROP_PRESENT, &pval) >= 0)
-		online = pval.intval;
-	if (!chip->dc_psy)
-		chip->dc_psy = power_supply_get_by_name("dc");
-	if (chip->dc_psy &&
-	    power_supply_get_property(chip->dc_psy,
-			POWER_SUPPLY_PROP_PRESENT, &pval) >= 0)
-		online |= pval.intval;
-	if (online == 0 && chip->usb_icl_votable)
-		vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
-	goto relax_exit;
+	return 0;
+}
 
-err_exit:
-	/* 0x2898: "Couldn't handle sw jeita rc = %d" then fall through to tail */
-	pr_err("Couldn't handle sw jeita rc = %d", -EINVAL);
-	goto tail_usb_dc;
+static void status_change_work(struct work_struct *work)
+{
+	struct lenovo_jeita_info *chip = container_of(work,
+			struct lenovo_jeita_info, status_change_work.work);
+	int rc;
+
+	if (!is_batt_available(chip))
+		goto relax_exit;
+	if (!is_bms_available(chip))
+		goto relax_exit;
+
+	if (!chip->config_is_read) {
+		if (chip->fcc_votable)
+			vote(chip->fcc_votable, JEITA_VOTER, false, 0);
+		if (chip->fv_votable)
+			vote(chip->fv_votable, JEITA_VOTER, false, 0);
+		if (chip->usb_icl_votable)
+			vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+		if (chip->dc_suspend_votable)
+			vote(chip->dc_suspend_votable, JEITA_VOTER, false, 0);
+	} else {
+		ktime_get();
+		rc = handle_jeita(chip);
+		if (rc < 0)
+			pr_err("Couldn't handle sw jeita rc = %d", rc);
+	}
+
+	if (!is_input_present(chip) && chip->usb_icl_votable)
+		vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
 
 relax_exit:
 	__pm_relax(chip->lenovo_jeita_ws);
@@ -933,7 +870,7 @@ static int jeita_notifier_call(struct notifier_block *nb,
 	if ((strcmp(psy->desc->name, "battery") == 0)
 			|| (strcmp(psy->desc->name, "usb") == 0)) {
 		__pm_stay_awake(chip->lenovo_jeita_ws);
-		schedule_delayed_work(&chip->status_change_work, 0);
+		queue_delayed_work_on(8, system_wq, &chip->status_change_work, 0);
 	}
 
 	return NOTIFY_OK;
@@ -1004,8 +941,7 @@ int lenovo_jeita_init(struct device *dev, bool lenovo_jeita_en)
 		goto release_wakeup_source;
 	}
 
-	schedule_delayed_work(&chip->get_config_work,
-			msecs_to_jiffies(GET_CONFIG_DELAY_MS));
+	queue_delayed_work_on(8, system_wq, &chip->get_config_work, 500);
 
 	the_chip = chip;
 	pr_err("lenovo_jeita_init success");

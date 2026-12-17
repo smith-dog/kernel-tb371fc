@@ -634,10 +634,6 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_POWER_AVG,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
-	POWER_SUPPLY_PROP_ELAPSED_MONTHS,
-	POWER_SUPPLY_PROP_GAUGE_VOLTAGE,
-	POWER_SUPPLY_PROP_BATTERY_MAINTENANCE,
-	POWER_SUPPLY_PROP_BATTERY_MAINTENANCE_SET,
 };
 #define bq27542_props bq27541_props
 #define bq27546_props bq27541_props
@@ -1883,16 +1879,6 @@ static int bq27xxx_battery_set_property(struct power_supply *psy,
 		case POWER_SUPPLY_PROP_TEMP:
 			di->fake_temp = val->intval;
 			break;
-		case POWER_SUPPLY_PROP_GAUGE_VOLTAGE:
-			ret = bq27xxx_battery_write_chgvolt(di, (u16)val->intval);
-			break;
-		case POWER_SUPPLY_PROP_BATTERY_MAINTENANCE:
-			di->battery_maintenance = val->intval;
-			break;
-		case POWER_SUPPLY_PROP_BATTERY_MAINTENANCE_SET:
-			bq27xxx_battery_maintenance(di);
-			break;
-
 		default:
 			break;
 	}
@@ -1986,16 +1972,6 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = BQ27XXX_MANUFACTURER;
-		break;
-	case POWER_SUPPLY_PROP_ELAPSED_MONTHS:
-		ret = bq27xxx_simple_value(di->cache.elapsed_months, val);
-		break;
-	case POWER_SUPPLY_PROP_GAUGE_VOLTAGE:
-		ret = bq27xxx_simple_value(di->cache.charge_voltage, val);
-		break;
-	case POWER_SUPPLY_PROP_BATTERY_MAINTENANCE:
-	case POWER_SUPPLY_PROP_BATTERY_MAINTENANCE_SET:
-		ret = bq27xxx_simple_value(di->battery_maintenance, val);
 		break;
 	default:
 		return -EINVAL;

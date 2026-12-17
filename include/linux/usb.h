@@ -852,6 +852,7 @@ extern phys_addr_t usb_get_sec_event_ring_phys_addr(
 extern phys_addr_t usb_get_xfer_ring_phys_addr(struct usb_device *dev,
 	struct usb_host_endpoint *ep, dma_addr_t *dma);
 extern int usb_get_controller_id(struct usb_device *dev);
+extern int export_usb_speed(void);
 
 extern int usb_stop_endpoint(struct usb_device *dev,
 	struct usb_host_endpoint *ep);

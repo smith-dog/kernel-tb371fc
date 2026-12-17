@@ -34,6 +34,7 @@ int vote_override(struct votable *votable, const char *override_client,
 		  bool state, int val);
 int rerun_election(struct votable *votable);
 struct votable *find_votable(const char *name);
+void get_votable_info(struct votable *votable);
 struct votable *create_votable(const char *name,
 				int votable_type,
 				int (*callback)(struct votable *votable,
