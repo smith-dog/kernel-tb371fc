@@ -47,9 +47,6 @@
 #include "debug.h"
 #include "xhci.h"
 
-static bool bc12_compliance;
-module_param(bc12_compliance, bool, 0644);
-MODULE_PARM_DESC(bc12_compliance, "Disable sending dp pulse for CDP");
 
 #define SDP_CONNETION_CHECK_TIME 10000 /* in ms */
 #define EXTCON_SYNC_EVENT_TIMEOUT_MS 1500 /* in ms */
@@ -3402,41 +3399,12 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 	 */
 	if (get_psy_type(mdwc) == POWER_SUPPLY_TYPE_USB_CDP &&
 			mdwc->vbus_active &&
-				!mdwc->check_eud_state && !bc12_compliance) {
+				!mdwc->check_eud_state) {
 		dev_dbg(mdwc->dev, "Connected to CDP, pull DP up\n");
 		usb_phy_drive_dp_pulse(mdwc->hs_phy, DP_PULSE_WIDTH_MSEC);
 	}
 
-	/* stock 157: charging_disabled (#780) gates the psy/SDP processing */
-	if (!mdwc->charging_disabled) {
-		union power_supply_propval pval = {0};
-		struct power_supply *psy = mdwc->usb_psy;
-
-		if (!psy) {
-			psy = power_supply_get_by_name("usb");
-			if (psy)
-				mdwc->usb_psy = psy;
-		}
-		if (psy && !power_supply_get_property(psy,
-				POWER_SUPPLY_PROP_PRESENT, &pval) &&
-				pval.intval &&
-				!power_supply_get_property(psy,
-				POWER_SUPPLY_PROP_REAL_TYPE, &pval) &&
-				pval.intval == POWER_SUPPLY_TYPE_USB &&
-				mdwc->vbus_active && !mdwc->check_eud_state) {
-			union power_supply_propval sd = {0};
-			int cur = mdwc->max_power;
-
-			if (cur == 500)
-				goto psy_done;
-			sd.intval = cur ? cur * 1000 : 500000;
-			power_supply_set_property(psy,
-				POWER_SUPPLY_PROP_SDP_CURRENT_MAX, &sd);
-			mdwc->max_power = cur;
-		}
-	}
-psy_done:
-    mdwc->id_state = DWC3_ID_FLOAT;
+	mdwc->id_state = DWC3_ID_FLOAT;
 
 	if (dwc3_is_otg_or_drd(dwc) && !mdwc->in_restart)
 		queue_work(mdwc->dwc3_wq, &mdwc->resume_work);
